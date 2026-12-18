@@ -11,6 +11,31 @@ from copilot.config import store_today
 from copilot.safety import mask_pii
 
 _ORDER_ID_PATTERN = re.compile(r"^#?qb[ -]?(\d{4})$", re.IGNORECASE)
+_REFUND_REASONS = frozenset(
+    {"damaged", "wrong_item", "missing", "expired", "not_working", "changed_mind"}
+)
+
+
+def _normalize_sku(sku: str) -> str:
+    """Return a SKU normalized for case-insensitive matching."""
+
+    if not isinstance(sku, str):
+        return ""
+    return sku.strip().upper()
+
+
+def _normalize_reason(reason: str) -> str:
+    """Normalize a refund reason by ignoring case and turning spaces/dashes into underscores."""
+
+    if not isinstance(reason, str):
+        return ""
+    return re.sub(r"[\s_-]+", "_", reason.strip().lower()).strip("_")
+
+
+def _refused(message: str) -> dict[str, Any]:
+    """Return a standard refused refund-check result."""
+
+    return {"eligible": False, "amount": 0, "message": message}
 
 
 def _mask_phone(phone: str) -> str:
@@ -120,6 +145,99 @@ class Store:
             "items": items,
             "delivery_fee": order["delivery_fee"],
             "total": order["total"],
+        }
+
+    def find_products(self, query: str) -> list[dict[str, Any]]:
+        """Return up to five products whose name or SKU contains the query."""
+
+        if not isinstance(query, str):
+            return []
+
+        needle = query.strip().lower()
+        if not needle:
+            return []
+
+        matches: list[dict[str, Any]] = []
+        for product in self._products:
+            name = str(product.get("name", ""))
+            sku = str(product.get("sku", ""))
+            if needle in name.lower() or needle in sku.lower():
+                matches.append(
+                    {
+                        "sku": sku,
+                        "name": name,
+                        "category": product.get("category", ""),
+                        "price": product.get("price", 0),
+                        "in_stock": bool(product.get("in_stock", False)),
+                    }
+                )
+                if len(matches) == 5:
+                    break
+        return matches
+
+    def _evaluate_refund(
+        self, order_id: str, sku: str, reason: str
+    ) -> dict[str, Any]:
+        """Shared refund-rule check used by check_refund and issue_refund."""
+
+        canonical_id = normalize_order_id(order_id)
+        order = self._orders.get(canonical_id) if canonical_id is not None else None
+        normalized_sku = _normalize_sku(sku)
+        normalized_reason = _normalize_reason(reason)
+        context = {
+            "order_id": canonical_id,
+            "sku": normalized_sku,
+            "reason": normalized_reason,
+        }
+
+        if order is None:
+            return {**_refused("Order not found."), **context}
+
+        if order.get("status") != "delivered":
+            return {
+                **_refused("Refund is only possible for delivered orders."),
+                **context,
+            }
+
+        matching_item = next(
+            (
+                item
+                for item in order["items"]
+                if _normalize_sku(item.get("sku", "")) == normalized_sku
+            ),
+            None,
+        )
+        if matching_item is None:
+            return {
+                **_refused("That item is not part of this order."),
+                **context,
+            }
+
+        if normalized_reason not in _REFUND_REASONS:
+            return {
+                **_refused(
+                    "Reason must be damaged, wrong_item, missing, expired, "
+                    "not_working or changed_mind."
+                ),
+                **context,
+            }
+
+        amount = matching_item["qty"] * matching_item["price"]
+        return {
+            "eligible": True,
+            "amount": amount,
+            "message": f"Eligible for a refund of Rs {amount}.",
+            **context,
+        }
+
+    def check_refund(self, order_id: str, sku: str, reason: str) -> dict[str, Any]:
+        """Check whether an order line is eligible for a refund without issuing it."""
+
+        result = self._evaluate_refund(order_id, sku, reason)
+        return {
+            "eligible": result["eligible"],
+            "amount": result["amount"],
+            "message": result["message"],
         }
 
     def list_tickets(self) -> list[dict[str, Any]]:
