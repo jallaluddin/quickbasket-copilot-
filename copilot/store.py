@@ -25,6 +25,18 @@ _REASON_CATEGORIES: dict[str, frozenset[str]] = {
 }
 _FRESH_DAY_LIMIT = 1
 _OTHER_DAY_LIMIT = 7
+_TICKET_CATEGORIES = frozenset(
+    {
+        "order_status",
+        "refund",
+        "delivery_problem",
+        "product_question",
+        "complaint",
+        "other",
+    }
+)
+_TICKET_PRIORITIES = frozenset({"low", "normal", "high", "urgent"})
+_TICKET_SUMMARY_MAX = 200
 
 
 def _normalize_sku(sku: str) -> str:
@@ -315,6 +327,68 @@ class Store:
         )
         self._refunded_lines.add((result["order_id"], result["sku"]))
         return {"ok": True, "refund_id": refund_id, "amount": result["amount"]}
+
+    def create_ticket(
+        self,
+        summary: str,
+        category: str,
+        priority: str,
+        order_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate and save a support ticket, returning its ticket number."""
+
+        if not isinstance(summary, str):
+            return {"ok": False, "error": "Summary must be text."}
+
+        trimmed_summary = summary.strip()
+        if not trimmed_summary:
+            return {"ok": False, "error": "Summary cannot be empty."}
+        if len(trimmed_summary) > _TICKET_SUMMARY_MAX:
+            return {
+                "ok": False,
+                "error": f"Summary must be at most {_TICKET_SUMMARY_MAX} characters.",
+            }
+
+        if not isinstance(category, str):
+            return {"ok": False, "error": "Category must be text."}
+        normalized_category = category.strip().lower()
+        if normalized_category not in _TICKET_CATEGORIES:
+            return {
+                "ok": False,
+                "error": "Category must be order_status, refund, delivery_problem, "
+                "product_question, complaint or other.",
+            }
+
+        if not isinstance(priority, str):
+            return {"ok": False, "error": "Priority must be text."}
+        normalized_priority = priority.strip().lower()
+        if normalized_priority not in _TICKET_PRIORITIES:
+            return {
+                "ok": False,
+                "error": "Priority must be low, normal, high or urgent.",
+            }
+
+        canonical_order_id: str | None = None
+        if order_id is not None:
+            canonical_order_id = normalize_order_id(order_id)
+            if (
+                canonical_order_id is None
+                or canonical_order_id not in self._orders
+            ):
+                return {"ok": False, "error": "Order not found."}
+
+        ticket_id = f"T-{self._next_ticket:04d}"
+        self._next_ticket += 1
+        self._tickets.append(
+            {
+                "ticket_id": ticket_id,
+                "summary": trimmed_summary,
+                "category": normalized_category,
+                "priority": normalized_priority,
+                "order_id": canonical_order_id,
+            }
+        )
+        return {"ok": True, "ticket_id": ticket_id}
 
     def list_tickets(self) -> list[dict[str, Any]]:
         """Return copies of all tickets created in this store."""
