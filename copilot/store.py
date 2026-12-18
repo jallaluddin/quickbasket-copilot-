@@ -14,6 +14,17 @@ _ORDER_ID_PATTERN = re.compile(r"^#?qb[ -]?(\d{4})$", re.IGNORECASE)
 _REFUND_REASONS = frozenset(
     {"damaged", "wrong_item", "missing", "expired", "not_working", "changed_mind"}
 )
+_ALL_CATEGORIES = frozenset({"fresh", "grocery", "household", "electronics"})
+_REASON_CATEGORIES: dict[str, frozenset[str]] = {
+    "damaged": _ALL_CATEGORIES,
+    "wrong_item": _ALL_CATEGORIES,
+    "missing": _ALL_CATEGORIES,
+    "expired": frozenset({"fresh", "grocery"}),
+    "not_working": frozenset({"electronics"}),
+    "changed_mind": frozenset({"grocery", "household"}),
+}
+_FRESH_DAY_LIMIT = 1
+_OTHER_DAY_LIMIT = 7
 
 
 def _normalize_sku(sku: str) -> str:
@@ -218,6 +229,42 @@ class Store:
                 **_refused(
                     "Reason must be damaged, wrong_item, missing, expired, "
                     "not_working or changed_mind."
+                ),
+                **context,
+            }
+
+        product = self._products_by_sku.get(normalized_sku, {})
+        category = str(product.get("category", "")).strip().lower()
+        if category not in _REASON_CATEGORIES[normalized_reason]:
+            return {
+                **_refused("That reason is not valid for this product category."),
+                **context,
+            }
+
+        delivered_text = order.get("delivered_on")
+        if not isinstance(delivered_text, str) or not delivered_text.strip():
+            return {**_refused("Order has no valid delivery date."), **context}
+
+        try:
+            delivered_on = date.fromisoformat(delivered_text.strip())
+        except ValueError:
+            return {**_refused("Order has no valid delivery date."), **context}
+
+        if delivered_on > self.today:
+            return {
+                **_refused("Delivery date is after today and is invalid."),
+                **context,
+            }
+
+        days_since_delivery = (self.today - delivered_on).days
+        day_limit = (
+            _FRESH_DAY_LIMIT if category == "fresh" else _OTHER_DAY_LIMIT
+        )
+        if days_since_delivery > day_limit:
+            return {
+                **_refused(
+                    f"The refund window has passed for this product "
+                    f"({day_limit} day(s) from delivery)."
                 ),
                 **context,
             }
