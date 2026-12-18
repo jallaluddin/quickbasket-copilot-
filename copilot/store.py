@@ -224,6 +224,12 @@ class Store:
                 **context,
             }
 
+        if (canonical_id, normalized_sku) in self._refunded_lines:
+            return {
+                **_refused("This item line has already been refunded."),
+                **context,
+            }
+
         if normalized_reason not in _REFUND_REASONS:
             return {
                 **_refused(
@@ -286,6 +292,29 @@ class Store:
             "amount": result["amount"],
             "message": result["message"],
         }
+
+    def issue_refund(
+        self, order_id: str, sku: str, reason: str
+    ) -> dict[str, Any]:
+        """Re-check all refund rules, record a refund and return its number and amount."""
+
+        result = self._evaluate_refund(order_id, sku, reason)
+        if not result["eligible"]:
+            return {"ok": False, "error": result["message"]}
+
+        refund_id = f"RF-{self._next_refund:04d}"
+        self._next_refund += 1
+        self._refunds.append(
+            {
+                "refund_id": refund_id,
+                "order_id": result["order_id"],
+                "sku": result["sku"],
+                "reason": result["reason"],
+                "amount": result["amount"],
+            }
+        )
+        self._refunded_lines.add((result["order_id"], result["sku"]))
+        return {"ok": True, "refund_id": refund_id, "amount": result["amount"]}
 
     def list_tickets(self) -> list[dict[str, Any]]:
         """Return copies of all tickets created in this store."""
