@@ -188,6 +188,7 @@ def _run_chat_cli(
     store: Store | None = None,
     eof_after_input: bool = False,
 ) -> tuple[int, Store]:
+    import copilot.agent as agent_module
     import copilot.cli as cli
     from copilot.store import Store as RealStore
 
@@ -196,6 +197,9 @@ def _run_chat_cli(
         if store is not None
         else RealStore(data_dir=str(REPO_ROOT / "data"), today=PROJECT_DATE)
     )
+    # The chat CLI normally runs from the project root; the test changes cwd
+    # only to keep the relative log path inside tmp_path.
+    monkeypatch.setattr(agent_module, "_POLICIES_PATH", REPO_ROOT / "data" / "policies.md")
     monkeypatch.setattr(cli, "get_model", lambda: model)
     monkeypatch.setattr(cli, "Store", lambda *args, **kwargs: selected_store)
 

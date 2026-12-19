@@ -2,10 +2,14 @@
 
 import argparse
 import json
+import uuid
 from pathlib import Path
 from typing import Any, Sequence
 
-from copilot.logs import summarize_logs
+from copilot.agent import build_agent
+from copilot.config import get_model
+from copilot.logs import _sanitize_value, _secret_values, summarize_logs
+from copilot.store import Store
 
 DEFAULT_LOG_PATH = Path("logs/copilot.jsonl")
 
@@ -67,11 +71,98 @@ def _run_logs_command(log_path: Path, last: int | None) -> int:
     return 0
 
 
+def _message_text(message: Any) -> str:
+    content = getattr(message, "content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                parts.append(str(part.get("text", part)))
+            else:
+                parts.append(str(part))
+        return "\n".join(parts)
+    return str(content)
+
+
+def _safe_display(value: Any) -> str:
+    """Mask personal data and configured secrets before terminal display."""
+
+    sanitized = _sanitize_value(value, _secret_values())
+    if isinstance(sanitized, str):
+        return sanitized
+    return json.dumps(sanitized, ensure_ascii=False)
+
+
+def _run_turn(agent: Any, message: str, thread_id: str) -> str | None:
+    """Stream one chat turn, showing tool steps and returning the final reply."""
+
+    config = {"configurable": {"thread_id": thread_id}}
+    final_reply: str | None = None
+    for chunk in agent.stream(
+        {"messages": [{"role": "user", "content": message}]},
+        config=config,
+        stream_mode="updates",
+    ):
+        if not isinstance(chunk, dict):
+            continue
+        for update in chunk.values():
+            if not isinstance(update, dict):
+                continue
+            for item in update.get("messages", []):
+                tool_calls = getattr(item, "tool_calls", None)
+                if tool_calls:
+                    for call in tool_calls:
+                        name = call.get("name", "")
+                        args = _safe_display(call.get("args", {}))
+                        print(f"Using tool: {name}({args})")
+                elif getattr(item, "type", None) == "ai":
+                    text = _message_text(item)
+                    if text.strip():
+                        final_reply = text
+    return final_reply
+
+
+def _run_chat_command() -> int:
+    model = get_model()
+    store = Store()
+    agent = build_agent(model, store)
+    thread_id = uuid.uuid4().hex
+
+    while True:
+        try:
+            raw = input("You: ")
+        except (EOFError, KeyboardInterrupt):
+            break
+
+        text = raw.strip()
+        if not text:
+            continue
+
+        command = text.lower()
+        if command == "exit":
+            break
+        if command == "new":
+            thread_id = uuid.uuid4().hex
+            print("Started a new chat.")
+            continue
+
+        reply = _run_turn(agent, text, thread_id)
+        if reply is not None:
+            print(reply)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser."""
 
     parser = argparse.ArgumentParser(prog="copilot.cli")
     subparsers = parser.add_subparsers(dest="command")
+
+    subparsers.add_parser("chat", help="Chat with the QuickBasket copilot.")
 
     logs_parser = subparsers.add_parser("logs", help="Show log summary or recent lines.")
     logs_parser.add_argument(
@@ -89,6 +180,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "chat":
+        return _run_chat_command()
     if args.command == "logs":
         return _run_logs_command(DEFAULT_LOG_PATH, args.last)
     parser.print_help()
