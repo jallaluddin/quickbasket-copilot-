@@ -222,7 +222,8 @@ def test_R24a_exact_five_tools_listed(tmp_path: Path) -> None:
 
     model = FakeChatModel(responses=[AIMessage(content="Hello.")])
     store = Store(today=PROJECT_DATE)
-    _build_agent(model, store, tmp_path / "logs" / "copilot.jsonl")
+    agent = _build_agent(model, store, tmp_path / "logs" / "copilot.jsonl")
+    _invoke_agent(agent, "Hello.", "thread-r24a")
 
     assert TOOL_NAMES == EXPECTED_TOOL_NAMES
     assert model.bind_tools_calls, "The agent never bound tools to the model."
@@ -340,7 +341,8 @@ def test_R24g_create_ticket_returns_t0001(tmp_path: Path) -> None:
 def test_R24h_tool_descriptions_explain_use_and_inputs(tmp_path: Path) -> None:
     model = FakeChatModel(responses=[AIMessage(content="Hello.")])
     store = Store(today=PROJECT_DATE)
-    _build_agent(model, store, tmp_path / "logs" / "copilot.jsonl")
+    agent = _build_agent(model, store, tmp_path / "logs" / "copilot.jsonl")
+    _invoke_agent(agent, "Hello.", "thread-r24h")
 
     tools = {tool["name"]: tool for tool in model.bind_tools_calls[-1]}
     assert set(tools) == set(EXPECTED_TOOL_NAMES)
