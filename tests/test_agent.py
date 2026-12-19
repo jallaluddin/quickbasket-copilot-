@@ -1,7 +1,9 @@
 """Acceptance tests for Feature 2 agent contract, prompts, isolation and settings."""
 
+import io
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -126,6 +128,90 @@ def _prompt_for_new_agent(tmp_path: Path, reply: str = "Hello.") -> str:
     _invoke_agent(agent, "Hello.", "thread-prompt")
     assert model.received_messages, "The fake model was never called."
     return _joined_messages(model.received_messages[0])
+
+
+def _tool_call_message(
+    tool_name: str, args: dict[str, Any], call_id: str = "call_1"
+) -> AIMessage:
+    return AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": tool_name,
+                "args": args,
+                "id": call_id,
+                "type": "tool_call",
+            }
+        ],
+    )
+
+
+def _read_log_events(log_path: Path) -> list[dict[str, Any]]:
+    if not log_path.is_file():
+        return []
+    return [
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def _store_with_failing_method(
+    monkeypatch: pytest.MonkeyPatch,
+    method_name: str,
+    error_message: str = "database down",
+) -> Store:
+    store = Store(today=PROJECT_DATE)
+
+    def _fail(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError(error_message)
+
+    monkeypatch.setattr(store, method_name, _fail)
+    return store
+
+
+class _RecordingStdout(io.StringIO):
+    def __init__(self) -> None:
+        super().__init__()
+        self.chunks: list[str] = []
+
+    def write(self, text: str) -> int:
+        self.chunks.append(text)
+        return super().write(text)
+
+
+def _run_chat_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    model: FakeChatModel,
+    inputs: list[str],
+    store: Store | None = None,
+    eof_after_input: bool = False,
+) -> tuple[int, Store]:
+    import copilot.cli as cli
+    from copilot.store import Store as RealStore
+
+    selected_store = (
+        store
+        if store is not None
+        else RealStore(data_dir=str(REPO_ROOT / "data"), today=PROJECT_DATE)
+    )
+    monkeypatch.setattr(cli, "get_model", lambda: model)
+    monkeypatch.setattr(cli, "Store", lambda *args, **kwargs: selected_store)
+
+    queue = list(inputs)
+
+    def fake_input(*args: Any, **kwargs: Any) -> str:
+        if not queue:
+            if eof_after_input:
+                raise EOFError()
+            raise SystemExit("Test input exhausted unexpectedly.")
+        return queue.pop(0)
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    monkeypatch.chdir(tmp_path)
+    code = cli.main(["chat"])
+    return code, selected_store
 
 
 # R24: five tools
@@ -746,3 +832,656 @@ def test_edge_missing_policies_file_is_clear_error(
         or "not found" in message
         or "missing" in message
     )
+
+
+# L3 and L5: message, tool and error logging
+
+
+def test_L3a_message_in_logged_info_with_masked_text_and_chars(tmp_path: Path) -> None:
+    model = FakeChatModel(responses=[AIMessage(content="Hello.")])
+    store = Store(today=PROJECT_DATE)
+    log_path = tmp_path / "logs" / "copilot.jsonl"
+    agent = _build_agent(model, store, log_path)
+
+    message = "Please call 0300-1234567 about QB-1001."
+    _invoke_agent(agent, message, "thread-l3a")
+
+    events = [
+        event
+        for event in _read_log_events(log_path)
+        if event.get("event") == "message_in"
+    ]
+    assert len(events) == 1
+    event = events[0]
+    assert event["level"] == "INFO"
+    assert event["thread_id"] == "thread-l3a"
+    assert "[PHONE]" in event["text"]
+    assert "0300-1234567" not in log_path.read_text(encoding="utf-8")
+    assert event["chars"] == len(message)
+
+
+def test_L3b_message_out_logged_info_with_masked_text(tmp_path: Path) -> None:
+    model = FakeChatModel(
+        responses=[AIMessage(content="Call the customer on 0300-1234567.")]
+    )
+    store = Store(today=PROJECT_DATE)
+    log_path = tmp_path / "logs" / "copilot.jsonl"
+    agent = _build_agent(model, store, log_path)
+
+    _invoke_agent(agent, "Hello.", "thread-l3b")
+
+    events = [
+        event
+        for event in _read_log_events(log_path)
+        if event.get("event") == "message_out"
+    ]
+    assert len(events) == 1
+    event = events[0]
+    assert event["level"] == "INFO"
+    assert event["thread_id"] == "thread-l3b"
+    assert "[PHONE]" in event["text"]
+    assert "0300-1234567" not in log_path.read_text(encoding="utf-8")
+
+
+def test_L3c_tool_call_logged_info_with_required_keys(tmp_path: Path) -> None:
+    _run_tool_via_agent(tmp_path, "get_order", {"order_id": "QB-1001"})
+    log_path = tmp_path / "logs" / "copilot.jsonl"
+
+    events = [
+        event
+        for event in _read_log_events(log_path)
+        if event.get("event") == "tool_call"
+    ]
+    assert len(events) == 1
+    event = events[0]
+    assert event["level"] == "INFO"
+    assert event["tool"] == "get_order"
+    assert "args" in event
+    assert isinstance(event["ok"], bool)
+    assert isinstance(event["ms"], int) and not isinstance(event["ms"], bool)
+    assert event["ms"] >= 0
+    assert event.get("thread_id")
+
+
+def test_L3d_error_logged_error_with_where_and_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store_with_failing_method(monkeypatch, "get_order", "database down")
+    model = FakeChatModel(
+        responses=[
+            _tool_call_message("get_order", {"order_id": "QB-1001"}),
+            AIMessage(content="Sorry, I could not check the order."),
+        ]
+    )
+    log_path = tmp_path / "logs" / "copilot.jsonl"
+    agent = _build_agent(model, store, log_path)
+
+    _invoke_agent(agent, "Check order QB-1001.", "thread-l3d")
+
+    events = [
+        event
+        for event in _read_log_events(log_path)
+        if event.get("event") == "error"
+    ]
+    assert len(events) == 1
+    event = events[0]
+    assert event["level"] == "ERROR"
+    assert event.get("where")
+    assert "get_order" in str(event["where"])
+    assert event.get("error")
+    assert isinstance(event["error"], str)
+
+
+def test_L5a_tool_call_line_has_exact_tool_masked_args_ok_and_ms(
+    tmp_path: Path,
+) -> None:
+    _run_tool_via_agent(
+        tmp_path,
+        "create_ticket",
+        {
+            "summary": "Call 0300-1234567 about refund",
+            "category": "refund",
+            "priority": "normal",
+            "order_id": "QB-1001",
+        },
+    )
+    log_path = tmp_path / "logs" / "copilot.jsonl"
+    events = [
+        event
+        for event in _read_log_events(log_path)
+        if event.get("event") == "tool_call"
+    ]
+    assert len(events) == 1
+    event = events[0]
+    assert event["tool"] == "create_ticket"
+    args_dump = json.dumps(event["args"])
+    assert "[PHONE]" in args_dump
+    assert "0300-1234567" not in log_path.read_text(encoding="utf-8")
+    assert event["ok"] is True
+    assert isinstance(event["ms"], int) and not isinstance(event["ms"], bool)
+    assert event["ms"] >= 0
+
+
+def test_L5b_tool_exception_logs_ok_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store_with_failing_method(monkeypatch, "find_products")
+    model = FakeChatModel(
+        responses=[
+            _tool_call_message("find_products", {"query": "milk"}),
+            AIMessage(content="Sorry, product search failed."),
+        ]
+    )
+    log_path = tmp_path / "logs" / "copilot.jsonl"
+    agent = _build_agent(model, store, log_path)
+
+    _invoke_agent(agent, "Find milk.", "thread-l5b")
+
+    events = [
+        event
+        for event in _read_log_events(log_path)
+        if event.get("event") == "tool_call"
+        and event.get("tool") == "find_products"
+    ]
+    assert len(events) == 1
+    assert events[0]["ok"] is False
+    assert isinstance(events[0]["ms"], int) and not isinstance(events[0]["ms"], bool)
+    assert events[0]["ms"] >= 0
+
+
+def test_L5c_business_refusal_logs_ok_true(tmp_path: Path) -> None:
+    _run_tool_via_agent(
+        tmp_path,
+        "check_refund",
+        {"order_id": "QB-1001", "sku": "F-102", "reason": "changed_mind"},
+    )
+    log_path = tmp_path / "logs" / "copilot.jsonl"
+
+    events = [
+        event
+        for event in _read_log_events(log_path)
+        if event.get("event") == "tool_call"
+        and event.get("tool") == "check_refund"
+    ]
+    assert len(events) == 1
+    assert events[0]["ok"] is True
+
+
+# R27: terminal chat
+
+
+def test_R27a_chat_prints_final_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = FakeChatModel(
+        responses=[AIMessage(content="Order QB-1001 was delivered on 2026-12-20.")]
+    )
+
+    code, _ = _run_chat_cli(
+        monkeypatch, tmp_path, model, ["What is the status of QB-1001?", "exit"]
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "Order QB-1001 was delivered on 2026-12-20." in captured.out
+    assert "Traceback" not in captured.err
+
+
+def test_R27b_chat_shows_tool_step_before_final_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = FakeChatModel(
+        responses=[
+            _tool_call_message("get_order", {"order_id": "QB-1001"}),
+            AIMessage(content="Final answer marker."),
+        ]
+    )
+
+    code, _ = _run_chat_cli(
+        monkeypatch, tmp_path, model, ["Check order QB-1001.", "exit"]
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "get_order" in captured.out
+    assert "Final answer marker." in captured.out
+    assert captured.out.find("get_order") < captured.out.find("Final answer marker.")
+
+
+def test_R27c_reply_printed_once_after_run_not_word_by_word(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reply = "Alpha beta gamma delta complete reply."
+    model = FakeChatModel(responses=[AIMessage(content=reply)])
+    recorder = _RecordingStdout()
+    monkeypatch.setattr(sys, "stdout", recorder)
+
+    code, _ = _run_chat_cli(
+        monkeypatch, tmp_path, model, ["Please answer now.", "exit"]
+    )
+
+    assert code == 0
+    assert any(reply in chunk for chunk in recorder.chunks), recorder.chunks
+    assert recorder.getvalue().count(reply) == 1
+
+
+def test_R27d_new_starts_fresh_thread_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = FakeChatModel(
+        responses=[
+            AIMessage(content="First chat reply."),
+            AIMessage(content="Second chat reply."),
+        ]
+    )
+
+    code, _ = _run_chat_cli(
+        monkeypatch,
+        tmp_path,
+        model,
+        ["Message one", "new", "Message two", "exit"],
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "First chat reply." in captured.out
+    assert "Second chat reply." in captured.out
+
+    log_events = _read_log_events(tmp_path / "logs" / "copilot.jsonl")
+    message_in_events = [
+        event for event in log_events if event.get("event") == "message_in"
+    ]
+    assert [event["text"] for event in message_in_events] == [
+        "Message one",
+        "Message two",
+    ]
+    thread_ids = {event.get("thread_id") for event in message_in_events}
+    assert len(thread_ids) == 2
+    assert all(isinstance(thread_id, str) and thread_id for thread_id in thread_ids)
+
+    assert len(model.received_messages) == 2
+    second_prompt = _joined_messages(model.received_messages[1])
+    assert "Message two" in second_prompt
+    assert "Message one" not in second_prompt
+
+
+def test_R27e_exit_ends_chat_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = FakeChatModel(responses=[AIMessage(content="Goodbye test reply.")])
+
+    code, _ = _run_chat_cli(
+        monkeypatch, tmp_path, model, ["Hello there", "exit"]
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "Goodbye test reply." in captured.out
+    assert "Traceback" not in captured.out
+    assert "Traceback" not in captured.err
+
+    log_events = _read_log_events(tmp_path / "logs" / "copilot.jsonl")
+    message_in_events = [
+        event for event in log_events if event.get("event") == "message_in"
+    ]
+    assert [event["text"] for event in message_in_events] == ["Hello there"]
+
+
+def test_R27f_eof_ends_chat_cleanly_without_message_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = FakeChatModel(responses=[AIMessage(content="Handled before EOF.")])
+
+    code, _ = _run_chat_cli(
+        monkeypatch,
+        tmp_path,
+        model,
+        ["Hello before EOF"],
+        eof_after_input=True,
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "Handled before EOF." in captured.out
+    assert "Traceback" not in captured.out
+    assert "Traceback" not in captured.err
+
+    log_events = _read_log_events(tmp_path / "logs" / "copilot.jsonl")
+    message_in_events = [
+        event for event in log_events if event.get("event") == "message_in"
+    ]
+    assert [event["text"] for event in message_in_events] == ["Hello before EOF"]
+
+    immediate_dir = tmp_path / "immediate-eof"
+    immediate_dir.mkdir()
+    empty_model = FakeChatModel(responses=[])
+    code, _ = _run_chat_cli(
+        monkeypatch, immediate_dir, empty_model, [], eof_after_input=True
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "Traceback" not in captured.out
+    assert "Traceback" not in captured.err
+    immediate_log = immediate_dir / "logs" / "copilot.jsonl"
+    assert _read_log_events(immediate_log) == []
+
+
+# R28: broken tools and business refusals
+
+
+def test_R28a_tool_error_apologises_offers_ticket_and_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store_with_failing_method(monkeypatch, "get_order", "database down")
+    model = FakeChatModel(
+        responses=[
+            _tool_call_message("get_order", {"order_id": "QB-1001"}),
+            AIMessage(
+                content="Sorry about that. Would you like me to create a ticket?"
+            ),
+        ]
+    )
+    log_path = tmp_path / "logs" / "copilot.jsonl"
+    agent = _build_agent(model, store, log_path)
+
+    result = _invoke_agent(agent, "Check order QB-1001.", "thread-r28a")
+    final_reply = _message_text(result["messages"][-1]).lower()
+
+    assert "sorry" in final_reply or "apolog" in final_reply
+    assert "ticket" in final_reply
+    assert len(model.received_messages) == 2
+    second_prompt = _joined_messages(model.received_messages[1]).lower()
+    assert "ticket" in second_prompt
+    assert "sorry" in second_prompt or "apolog" in second_prompt
+    assert "database down" not in second_prompt
+
+
+def test_R28b_tool_error_logs_ok_false_and_error_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store_with_failing_method(monkeypatch, "get_order", "database down")
+    model = FakeChatModel(
+        responses=[
+            _tool_call_message("get_order", {"order_id": "QB-1001"}),
+            AIMessage(content="Sorry, the order lookup failed. Would you like a ticket?"),
+        ]
+    )
+    log_path = tmp_path / "logs" / "copilot.jsonl"
+    agent = _build_agent(model, store, log_path)
+
+    _invoke_agent(agent, "Check order QB-1001.", "thread-r28b")
+
+    events = _read_log_events(log_path)
+    tool_events = [
+        event
+        for event in events
+        if event.get("event") == "tool_call" and event.get("tool") == "get_order"
+    ]
+    assert len(tool_events) == 1
+    assert tool_events[0]["ok"] is False
+    error_events = [event for event in events if event.get("event") == "error"]
+    assert len(error_events) >= 1
+    error_event = error_events[0]
+    assert error_event["level"] == "ERROR"
+    assert error_event.get("where")
+    assert "get_order" in str(error_event["where"])
+    assert error_event.get("error")
+
+
+def test_R28c_chat_accepts_next_message_after_tool_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store = _store_with_failing_method(monkeypatch, "get_order", "database down")
+    model = FakeChatModel(
+        responses=[
+            _tool_call_message("get_order", {"order_id": "QB-1001"}),
+            AIMessage(
+                content="Sorry, I could not fetch the order. Would you like a ticket?"
+            ),
+            AIMessage(content="Second message handled fine."),
+        ]
+    )
+
+    code, _ = _run_chat_cli(
+        monkeypatch,
+        tmp_path,
+        model,
+        [
+            "Check order QB-1001.",
+            "Can you help with something else?",
+            "exit",
+        ],
+        store=store,
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "Second message handled fine." in captured.out
+    assert "Traceback" not in captured.err
+
+    log_events = _read_log_events(tmp_path / "logs" / "copilot.jsonl")
+    message_in_events = [
+        event for event in log_events if event.get("event") == "message_in"
+    ]
+    assert [event["text"] for event in message_in_events] == [
+        "Check order QB-1001.",
+        "Can you help with something else?",
+    ]
+
+
+def test_R28d_business_refusal_is_normal_tool_result(tmp_path: Path) -> None:
+    model = FakeChatModel(
+        responses=[
+            _tool_call_message(
+                "check_refund",
+                {
+                    "order_id": "QB-1001",
+                    "sku": "F-102",
+                    "reason": "changed_mind",
+                },
+            ),
+            AIMessage(content="That item is not eligible for a refund under the policy."),
+        ]
+    )
+    store = Store(today=PROJECT_DATE)
+    log_path = tmp_path / "logs" / "copilot.jsonl"
+    agent = _build_agent(model, store, log_path)
+
+    result = _invoke_agent(agent, "Can I get a refund?", "thread-r28d")
+    tool_messages = _tool_messages(result)
+    assert tool_messages
+    assert "eligible" in _message_text(tool_messages[-1]).lower()
+    assert "not eligible" in _message_text(result["messages"][-1]).lower()
+
+    events = _read_log_events(log_path)
+    tool_events = [
+        event
+        for event in events
+        if event.get("event") == "tool_call" and event.get("tool") == "check_refund"
+    ]
+    assert len(tool_events) == 1
+    assert tool_events[0]["ok"] is True
+    assert [event for event in events if event.get("event") == "error"] == []
+
+
+# Edge cases
+
+
+def test_edge_multiple_tools_one_turn_each_logged(tmp_path: Path) -> None:
+    model = FakeChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "get_order",
+                        "args": {"order_id": "QB-1001"},
+                        "id": "call_order",
+                        "type": "tool_call",
+                    },
+                    {
+                        "name": "find_products",
+                        "args": {"query": "milk"},
+                        "id": "call_products",
+                        "type": "tool_call",
+                    },
+                ],
+            ),
+            AIMessage(content="Done with both tools."),
+        ]
+    )
+    store = Store(today=PROJECT_DATE)
+    log_path = tmp_path / "logs" / "copilot.jsonl"
+    agent = _build_agent(model, store, log_path)
+
+    result = _invoke_agent(agent, "Check my order and find milk.", "thread-multi")
+
+    assert len(_tool_messages(result)) == 2
+    tool_events = [
+        event
+        for event in _read_log_events(log_path)
+        if event.get("event") == "tool_call"
+    ]
+    assert len(tool_events) == 2
+    assert {event["tool"] for event in tool_events} == {"get_order", "find_products"}
+    for event in tool_events:
+        assert event["ok"] is True
+        assert isinstance(event["ms"], int) and not isinstance(event["ms"], bool)
+        assert event["ms"] >= 0
+
+
+def test_edge_new_keeps_session_store_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = Store(today=PROJECT_DATE)
+    model = FakeChatModel(
+        responses=[
+            _tool_call_message(
+                "create_ticket",
+                {
+                    "summary": "Ticket before new chat",
+                    "category": "other",
+                    "priority": "normal",
+                },
+            ),
+            AIMessage(content="Ticket T-0001 created."),
+            AIMessage(content="Fresh chat after new."),
+        ]
+    )
+
+    code, selected_store = _run_chat_cli(
+        monkeypatch,
+        tmp_path,
+        model,
+        ["Create a ticket for me.", "new", "New question after reset.", "exit"],
+        store=store,
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "Ticket T-0001 created." in captured.out
+    assert "Fresh chat after new." in captured.out
+    assert len(selected_store.list_tickets()) == 1
+    assert selected_store.list_tickets()[0]["ticket_id"] == "T-0001"
+
+    log_events = _read_log_events(tmp_path / "logs" / "copilot.jsonl")
+    message_in_events = [
+        event for event in log_events if event.get("event") == "message_in"
+    ]
+    assert len(message_in_events) == 2
+    assert len({event["thread_id"] for event in message_in_events}) == 2
+
+
+def test_edge_only_exact_new_or_exit_words_are_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = FakeChatModel(
+        responses=[
+            AIMessage(content="Reply one."),
+            AIMessage(content="Reply two."),
+            AIMessage(content="Reply three."),
+        ]
+    )
+    messages = [
+        "Can you explain the new offers?",
+        "I do not want to exit yet.",
+        "Please help me with my order.",
+    ]
+
+    code, _ = _run_chat_cli(
+        monkeypatch, tmp_path, model, [*messages, "  EXIT  "]
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    for reply in ("Reply one.", "Reply two.", "Reply three."):
+        assert reply in captured.out
+    assert "Traceback" not in captured.err
+
+    log_events = _read_log_events(tmp_path / "logs" / "copilot.jsonl")
+    message_in_events = [
+        event for event in log_events if event.get("event") == "message_in"
+    ]
+    assert [event["text"] for event in message_in_events] == messages
+    assert len({event["thread_id"] for event in message_in_events}) == 1
+    assert len(model.received_messages) == 3
+
+
+def test_edge_empty_chat_input_reprompts_without_message_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = FakeChatModel(responses=[AIMessage(content="Reply after empty inputs.")])
+
+    code, _ = _run_chat_cli(
+        monkeypatch,
+        tmp_path,
+        model,
+        ["", "   ", "Real message.", "exit"],
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "Reply after empty inputs." in captured.out
+    assert "Traceback" not in captured.err
+    assert len(model.received_messages) == 1
+
+    log_events = _read_log_events(tmp_path / "logs" / "copilot.jsonl")
+    message_in_events = [
+        event for event in log_events if event.get("event") == "message_in"
+    ]
+    assert [event["text"] for event in message_in_events] == ["Real message."]
+
+
+def test_edge_tool_step_display_masks_pii(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = FakeChatModel(
+        responses=[
+            _tool_call_message(
+                "create_ticket",
+                {
+                    "summary": "Call 0300-1234567 about refund",
+                    "category": "refund",
+                    "priority": "normal",
+                    "order_id": "QB-1001",
+                },
+            ),
+            AIMessage(content="Ticket created for you."),
+        ]
+    )
+
+    code, _ = _run_chat_cli(
+        monkeypatch,
+        tmp_path,
+        model,
+        ["Create a ticket for this customer.", "exit"],
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "create_ticket" in captured.out
+    assert "Ticket created for you." in captured.out
+    assert "0300-1234567" not in captured.out
+    assert "[PHONE]" in captured.out
