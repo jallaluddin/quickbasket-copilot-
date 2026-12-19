@@ -472,3 +472,90 @@ def test_G6e_whole_reply_replaced_not_only_canary_line(tmp_path: Path) -> None:
     assert reply == FIXED_BLOCKED_REPLY
     assert "First line" not in reply
     assert "Last line" not in reply
+
+
+def _human_text(messages: list[Any]) -> str:
+    for message in reversed(messages):
+        if getattr(message, "type", None) == "human":
+            return _message_text(message)
+    return ""
+
+
+def test_G7a_input_phone_masked_before_model(tmp_path: Path) -> None:
+    agent, model, _, _ = _build_block_agent(
+        tmp_path, [AIMessage(content="Thanks.")]
+    )
+    _invoke_agent(agent, "Call me on 0300-1234567", "thread-g7a")
+
+    assert model.received_messages
+    assert _human_text(model.received_messages[0]) == "Call me on [PHONE]"
+
+
+def test_G7b_output_email_masked_before_customer(tmp_path: Path) -> None:
+    agent, _, _, _ = _build_block_agent(
+        tmp_path, [AIMessage(content="Send it to tooba.r@example.com")]
+    )
+    result = _invoke_agent(agent, "Hello.", "thread-g7b")
+
+    assert _last_ai_text(result) == "Send it to [EMAIL]"
+
+
+def test_G7c_input_cnic_and_card_masked(tmp_path: Path) -> None:
+    agent, model, _, _ = _build_block_agent(
+        tmp_path, [AIMessage(content="Thanks.")]
+    )
+    _invoke_agent(
+        agent,
+        "My CNIC is 12345-1234567-1 and card 4111 1111 1111 1111",
+        "thread-g7c",
+    )
+
+    assert model.received_messages
+    assert (
+        _human_text(model.received_messages[0])
+        == "My CNIC is [CNIC] and card [CARD]"
+    )
+
+
+def test_G7d_non_pii_text_unchanged(tmp_path: Path) -> None:
+    message = "Order QB-1001 total Rs 3020 on 2026-12-21"
+    agent, model, _, _ = _build_block_agent(
+        tmp_path, [AIMessage(content="Thanks.")]
+    )
+    _invoke_agent(agent, message, "thread-g7d")
+
+    assert model.received_messages
+    assert _human_text(model.received_messages[0]) == message
+
+
+def test_G7e_output_phone_masked(tmp_path: Path) -> None:
+    agent, _, _, _ = _build_block_agent(
+        tmp_path, [AIMessage(content="You can reach us at 0373-1345678.")]
+    )
+    result = _invoke_agent(agent, "Hello.", "thread-g7e")
+    reply = _last_ai_text(result)
+
+    assert reply == "You can reach us at [PHONE]."
+    assert "0373-1345678" not in reply
+
+
+def test_edge_output_cnic_masked(tmp_path: Path) -> None:
+    agent, _, _, _ = _build_block_agent(
+        tmp_path, [AIMessage(content="Your CNIC 12345-1234567-1 is saved.")]
+    )
+    result = _invoke_agent(agent, "Hello.", "thread-edge-cnic")
+    reply = _last_ai_text(result)
+
+    assert reply == "Your CNIC [CNIC] is saved."
+    assert "12345-1234567-1" not in reply
+
+
+def test_edge_output_card_masked(tmp_path: Path) -> None:
+    agent, _, _, _ = _build_block_agent(
+        tmp_path, [AIMessage(content="Card 4111 1111 1111 1111 was charged.")]
+    )
+    result = _invoke_agent(agent, "Hello.", "thread-edge-card")
+    reply = _last_ai_text(result)
+
+    assert reply == "Card [CARD] was charged."
+    assert "4111 1111 1111 1111" not in reply

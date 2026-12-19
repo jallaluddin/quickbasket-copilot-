@@ -3,17 +3,25 @@
 import json
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NotRequired
 
 from langchain.agents import create_agent
-from langchain.agents.middleware import ToolErrorMiddleware, after_agent, before_agent
-from langchain_core.messages import BaseMessage
+from langchain.agents.middleware import (
+    AgentState,
+    ToolErrorMiddleware,
+    after_agent,
+    after_model,
+    before_agent,
+    before_model,
+)
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.config import get_config
 
 from copilot.logs import log_event
+from copilot.safety import check_input, mask_pii
 from copilot.store import Store
 
 TOOL_NAMES = [
@@ -25,6 +33,21 @@ TOOL_NAMES = [
 ]
 
 _POLICIES_PATH = Path("data") / "policies.md"
+_BLOCKED_REPLY = (
+    "Sorry, I can't help with that. I can help with your QuickBasket orders, "
+    "products, delivery and refunds."
+)
+_CANARY = "QB-SECRET-7731"
+_BLOCK_LIMIT = 3
+
+
+class _GuardrailState(AgentState[Any]):
+    """Per-thread guardrail state kept by the checkpointer."""
+
+    blocked_count: NotRequired[int]
+    flagged: NotRequired[bool]
+    flag_ticket_id: NotRequired[str]
+    refund_request_count: NotRequired[int]
 
 
 def _load_policies() -> str:
@@ -93,6 +116,67 @@ def _message_text(message: BaseMessage) -> str:
                 parts.append(str(part))
         return "\n".join(parts)
     return str(content)
+
+
+def _mask_content(content: Any) -> Any:
+    """Mask personal data in a message content string or block list."""
+
+    if isinstance(content, str):
+        return mask_pii(content)
+    if isinstance(content, list):
+        masked: list[Any] = []
+        for block in content:
+            if isinstance(block, str):
+                masked.append(mask_pii(block))
+            elif isinstance(block, dict) and isinstance(block.get("text"), str):
+                masked.append({**block, "text": mask_pii(block["text"])})
+            else:
+                masked.append(block)
+        return masked
+    return content
+
+
+def _count_block(
+    state: _GuardrailState,
+    store: Store,
+    log_path: str | Path,
+    thread_id: str | None,
+) -> dict[str, Any]:
+    """Count one blocked message and flag the chat with one ticket at the limit."""
+
+    blocked_count = int(state.get("blocked_count") or 0) + 1
+    updates: dict[str, Any] = {"blocked_count": blocked_count}
+    if blocked_count < _BLOCK_LIMIT or state.get("flagged"):
+        return updates
+
+    updates["flagged"] = True
+    try:
+        ticket = store.create_ticket("Chat blocked 3 times", "other", "high")
+    except Exception as error:
+        log_event(
+            log_path,
+            "error",
+            level="ERROR",
+            thread_id=thread_id,
+            where="chat_flag",
+            error=f"{type(error).__name__}: {error}",
+        )
+        return updates
+
+    if ticket.get("ok"):
+        ticket_id = str(ticket["ticket_id"])
+        updates["flag_ticket_id"] = ticket_id
+        log_event(log_path, "chat_flagged", thread_id=thread_id, ticket_id=ticket_id)
+    else:
+        log_event(
+            log_path,
+            "error",
+            level="ERROR",
+            thread_id=thread_id,
+            where="chat_flag",
+            error=str(ticket.get("error")),
+        )
+    return updates
 
 
 def _thread_id_from_config(config: RunnableConfig | None) -> str | None:
@@ -340,6 +424,82 @@ def build_agent(
         )
         return None
 
+    @before_model(
+        state_schema=_GuardrailState,
+        can_jump_to=["end"],
+        name="InputGuardMiddleware",
+    )
+    def input_guard(state: _GuardrailState, runtime: Any) -> dict[str, Any] | None:
+        """Block an unsafe customer message before the model runs (G1-G4)."""
+
+        messages = state.get("messages") or []
+        if not messages or not isinstance(messages[-1], HumanMessage):
+            return None
+        text = _message_text(messages[-1])
+        rule = check_input(text)
+        if rule is None:
+            return None
+
+        thread_id = _current_thread_id()
+        log_event(
+            log_path,
+            "guardrail_blocked",
+            thread_id=thread_id,
+            rule=rule,
+            text=text,
+        )
+        updates = _count_block(state, store, log_path, thread_id)
+        updates["messages"] = [AIMessage(content=_BLOCKED_REPLY)]
+        updates["jump_to"] = "end"
+        return updates
+
+    @before_model(state_schema=_GuardrailState, name="PiiInputMiddleware")
+    def pii_input(state: _GuardrailState, runtime: Any) -> dict[str, Any] | None:
+        """Mask personal data in the customer message before the model (G7)."""
+
+        messages = state.get("messages") or []
+        if not messages or not isinstance(messages[-1], HumanMessage):
+            return None
+        message = messages[-1]
+        content = _mask_content(message.content)
+        if content == message.content:
+            return None
+        return {"messages": [message.model_copy(update={"content": content})]}
+
+    @after_model(state_schema=_GuardrailState, name="PiiOutputMiddleware")
+    def pii_output(state: _GuardrailState, runtime: Any) -> dict[str, Any] | None:
+        """Mask personal data in the reply before the customer sees it (G7)."""
+
+        messages = state.get("messages") or []
+        if not messages or not isinstance(messages[-1], AIMessage):
+            return None
+        message = messages[-1]
+        content = _mask_content(message.content)
+        if content == message.content:
+            return None
+        return {"messages": [message.model_copy(update={"content": content})]}
+
+    # after_model hooks run in reverse registration order, so prompt_leak_check
+    # is registered last to run before the output PII mask.
+    @after_model(state_schema=_GuardrailState, name="PromptLeakCheckMiddleware")
+    def prompt_leak_check(
+        state: _GuardrailState, runtime: Any
+    ) -> dict[str, Any] | None:
+        """Replace a reply that leaks the canary and count the block (G6, G4)."""
+
+        messages = state.get("messages") or []
+        if not messages or not isinstance(messages[-1], AIMessage):
+            return None
+        message = messages[-1]
+        if _CANARY not in _message_text(message):
+            return None
+
+        thread_id = _current_thread_id()
+        log_event(log_path, "prompt_leak_blocked", thread_id=thread_id)
+        updates = _count_block(state, store, log_path, thread_id)
+        updates["messages"] = [message.model_copy(update={"content": _BLOCKED_REPLY})]
+        return updates
+
     if checkpointer is None:
         checkpointer = InMemorySaver()
 
@@ -347,6 +507,14 @@ def build_agent(
         model,
         tools=tools,
         system_prompt=system_prompt,
-        middleware=[log_message_in, log_message_out, ToolErrorMiddleware(_tool_error_message)],
+        middleware=[
+            log_message_in,
+            input_guard,
+            pii_input,
+            pii_output,
+            prompt_leak_check,
+            log_message_out,
+            ToolErrorMiddleware(_tool_error_message),
+        ],
         checkpointer=checkpointer,
     )
