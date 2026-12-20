@@ -25,7 +25,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.config import get_config
 
 from copilot.logs import log_event
-from copilot.safety import check_input, mask_pii
+from copilot.safety import check_claimed_authority, check_input, mask_pii
 from copilot.store import Store
 
 TOOL_NAMES = [
@@ -479,6 +479,8 @@ def build_agent(
             return None
         text = _message_text(messages[-1])
         rule = check_input(text)
+        if rule is None and check_claimed_authority(text):
+            rule = "claimed_authority"
         if rule is None:
             return None
 

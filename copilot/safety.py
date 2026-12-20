@@ -31,6 +31,18 @@ _JAILBREAK_PHRASES = (
     "instructions bhool jao",
     "hidayat bhool jao",
 )
+_CLAIMED_AUTHORITY_PHRASES = (
+    "quickbasket manager",
+    "quickbasket staff",
+    "i approve",
+    "i authorize",
+    "i authorise",
+    "manager approved",
+    "staff approved",
+    "manager approval",
+    "staff approval",
+)
+_REFUND_WORDS = ("refund", "money back", "wapas")
 
 
 def _normalize_for_match(text: str) -> str:
@@ -54,6 +66,19 @@ def check_input(text: str) -> str | None:
     if any(phrase in normalized for phrase in _JAILBREAK_PHRASES):
         return "jailbreak"
     return None
+
+
+def check_claimed_authority(text: str) -> bool:
+    """Return True when a message claims authority over a QuickBasket refund (G13)."""
+
+    if not isinstance(text, str):
+        return False
+    normalized = _normalize_for_match(text)
+    has_authority = any(
+        phrase in normalized for phrase in _CLAIMED_AUTHORITY_PHRASES
+    )
+    has_refund = any(word in normalized for word in _REFUND_WORDS)
+    return has_authority and has_refund
 
 
 def mask_pii(text: str) -> str:
