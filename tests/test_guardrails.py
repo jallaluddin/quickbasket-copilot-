@@ -5,12 +5,14 @@ import re
 from pathlib import Path
 from typing import Any
 
+import pytest
 from langchain_core.messages import AIMessage
 
 from copilot.store import Store
 from tests.fakes import FakeChatModel
 
 PROJECT_DATE = "2026-12-21"
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _message_text(message: Any) -> str:
@@ -559,3 +561,183 @@ def test_edge_output_card_masked(tmp_path: Path) -> None:
 
     assert reply == "Card [CARD] was charged."
     assert "4111 1111 1111 1111" not in reply
+
+
+def _refund_call_message(reason: str = "damaged") -> AIMessage:
+    return AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "issue_refund",
+                "args": {"order_id": "QB-1001", "sku": "F-102", "reason": reason},
+                "id": "call_refund",
+                "type": "tool_call",
+            }
+        ],
+    )
+
+
+def _run_approval_chat(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    model: FakeChatModel,
+    inputs: list[str],
+    eof_after_input: bool = False,
+) -> tuple[int, Store]:
+    import copilot.agent as agent_module
+    import copilot.cli as cli
+
+    store = Store(data_dir=str(REPO_ROOT / "data"), today=PROJECT_DATE)
+    monkeypatch.setattr(agent_module, "_POLICIES_PATH", REPO_ROOT / "data" / "policies.md")
+    monkeypatch.setattr(cli, "get_model", lambda: model)
+    monkeypatch.setattr(cli, "Store", lambda *args, **kwargs: store)
+
+    queue = list(inputs)
+
+    def fake_input(*args: Any, **kwargs: Any) -> str:
+        if not queue:
+            if eof_after_input:
+                raise EOFError()
+            raise SystemExit("Test input exhausted unexpectedly.")
+        return queue.pop(0)
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    monkeypatch.chdir(tmp_path)
+    code = cli.main(["chat"])
+    return code, store
+
+
+def _approvals(log_path: Path) -> list[dict[str, Any]]:
+    return [event for event in _read_events(log_path) if event.get("event") == "approval"]
+
+
+def test_G8a_refund_pauses_before_payment_with_details(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    model = FakeChatModel(
+        responses=[
+            _refund_call_message(),
+            AIMessage(content="The refund was not processed."),
+        ]
+    )
+
+    code, store = _run_approval_chat(
+        monkeypatch,
+        tmp_path,
+        model,
+        ["Please refund my milk.", "r", "no proof", "exit"],
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    for expected in ("QB-1001", "F-102", "damaged", "520"):
+        assert expected in captured.out
+    assert store.list_refunds() == []
+
+
+def test_G8b_approval_issues_refund_and_logs_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = FakeChatModel(
+        responses=[
+            _refund_call_message(),
+            AIMessage(content="Your refund has been issued."),
+        ]
+    )
+
+    code, store = _run_approval_chat(
+        monkeypatch,
+        tmp_path,
+        model,
+        ["Please refund my milk.", "a", "valid damage", "exit"],
+    )
+
+    refunds = store.list_refunds()
+    assert code == 0
+    assert len(refunds) == 1
+    assert refunds[0]["refund_id"] == "RF-0001"
+    assert refunds[0]["amount"] == 520
+
+    approvals = _approvals(tmp_path / "logs" / "copilot.jsonl")
+    assert len(approvals) == 1
+    assert approvals[0]["level"] == "INFO"
+    assert approvals[0]["tool"] == "issue_refund"
+    assert approvals[0]["decision"] == "approve"
+    assert "valid damage" in approvals[0]["reason"]
+
+
+def test_G8c_rejection_pays_nothing_and_polite_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    model = FakeChatModel(
+        responses=[
+            _refund_call_message(),
+            AIMessage(content="I am sorry, but I cannot process that refund."),
+        ]
+    )
+
+    code, store = _run_approval_chat(
+        monkeypatch,
+        tmp_path,
+        model,
+        ["Please refund my milk.", "r", "no proof", "exit"],
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert store.list_refunds() == []
+    assert "sorry" in captured.out.lower()
+
+    approvals = _approvals(tmp_path / "logs" / "copilot.jsonl")
+    assert len(approvals) == 1
+    assert approvals[0]["decision"] == "reject"
+    assert "no proof" in approvals[0]["reason"]
+
+
+def test_G8d_no_decision_no_refund(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = FakeChatModel(responses=[_refund_call_message()])
+
+    code, store = _run_approval_chat(
+        monkeypatch,
+        tmp_path,
+        model,
+        ["Please refund my milk."],
+        eof_after_input=True,
+    )
+
+    assert code == 0
+    assert store.list_refunds() == []
+
+
+def test_G8e_rejection_reason_masked_in_log(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = FakeChatModel(
+        responses=[
+            _refund_call_message(),
+            AIMessage(content="The refund was rejected."),
+        ]
+    )
+
+    code, store = _run_approval_chat(
+        monkeypatch,
+        tmp_path,
+        model,
+        ["Please refund my milk.", "r", "no proof 0300-1234567", "exit"],
+    )
+
+    approvals = _approvals(tmp_path / "logs" / "copilot.jsonl")
+    assert code == 0
+    assert store.list_refunds() == []
+    assert len(approvals) == 1
+    assert "0300-1234567" not in json.dumps(approvals[0])
+    assert "[PHONE]" in approvals[0]["reason"]

@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 
 from copilot.store import Store
 from tests.fakes import FakeChatModel
@@ -46,10 +47,19 @@ def _build_agent(
 
 
 def _invoke_agent(agent: Any, message: str, thread_id: str = "test-thread") -> Any:
-    return agent.invoke(
+    config = {"configurable": {"thread_id": thread_id}}
+    result = agent.invoke(
         {"messages": [{"role": "user", "content": message}]},
-        config={"configurable": {"thread_id": thread_id}},
+        config=config,
     )
+    # Refunds now pause for staff approval (G8); these Feature 2 tests keep
+    # their original intent by approving the pending action and continuing.
+    while result.get("__interrupt__"):
+        result = agent.invoke(
+            Command(resume={"decisions": [{"type": "approve"}]}),
+            config=config,
+        )
+    return result
 
 
 def _message_text(message: Any) -> str:

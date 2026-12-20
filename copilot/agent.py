@@ -8,6 +8,7 @@ from typing import Any, Callable, NotRequired
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
     AgentState,
+    HumanInTheLoopMiddleware,
     ToolErrorMiddleware,
     after_agent,
     after_model,
@@ -500,6 +501,32 @@ def build_agent(
         updates["messages"] = [message.model_copy(update={"content": _BLOCKED_REPLY})]
         return updates
 
+    def describe_refund(
+        tool_call: dict[str, Any], state: Any, runtime: Any
+    ) -> str:
+        """Show the order, item, reason and amount before a refund is approved."""
+
+        args = tool_call.get("args") or {}
+        order_id = str(args.get("order_id", ""))
+        sku = str(args.get("sku", ""))
+        reason = str(args.get("reason", ""))
+        amount = store.check_refund(order_id, sku, reason).get("amount", 0)
+
+        item_name = sku
+        order = store.get_order(order_id)
+        if order:
+            for item in order.get("items", []):
+                if str(item.get("sku", "")).upper() == sku.upper():
+                    name = str(item.get("name", "")).strip()
+                    item_name = f"{sku} {name}".strip()
+                    break
+
+        return (
+            "Refund approval needed\n"
+            f"Order: {order_id}   Item: {item_name}\n"
+            f"Reason: {reason}   Amount: Rs {amount}"
+        )
+
     if checkpointer is None:
         checkpointer = InMemorySaver()
 
@@ -511,6 +538,14 @@ def build_agent(
             log_message_in,
             input_guard,
             pii_input,
+            HumanInTheLoopMiddleware(
+                interrupt_on={
+                    "issue_refund": {
+                        "allowed_decisions": ["approve", "reject"],
+                        "description": describe_refund,
+                    }
+                }
+            ),
             pii_output,
             prompt_leak_check,
             log_message_out,
