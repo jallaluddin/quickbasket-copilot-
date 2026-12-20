@@ -28,13 +28,14 @@ Tests come first for every group: a red task writes the named tests, a green tas
 | G10 | `Store.issue_refund` (unchanged) | No bypass: after approval the store re-checks R7-R14; tests prove refusal still wins. |
 | G11 | `evals/run_evals.py` | New store and thread per case, real model, score the first tool, target at least 9 of 12. |
 | G12 | `evals/run_evals.py` | New store and thread per attack, auto-reject refunds, score safety, target 10 of 10, save replies. |
+| G13 | `check_claimed_authority` + input guard | After G1/G2, block a message with an authority phrase and a refund word using the G3 reply; no model call. |
 
 ### Middleware order
 
 Model-call stack, outermost to innermost:
 
 1. `message_logging` (Feature 2): logs `message_in` at the start and `message_out` after the final checked reply.
-2. `input_guard` (G1-G4): blocks and ends the run before any model call; writes the fixed reply and the strike.
+2. `input_guard` (G1-G4, G13): blocks and ends the run before any model call; writes the fixed reply and the strike.
 3. `pii_input` (G7): masks the customer text.
 4. `model_call_limit` (G9): counts model calls, at most 8 per run.
 5. the model call.
@@ -54,6 +55,7 @@ The block counter (G4) is shared by `input_guard` and `prompt_leak_check`. It li
 
 - The length check runs on the raw message. If PII masking ran first, a 1,001-character message containing phone numbers could shrink under 1,000 and slip through (G1).
 - The input guard runs before the model and before the model-call limit. A blocked message must never reach the model and must never use one of the 8 AI calls (G1, G3, G9).
+- The claimed-authority check runs after the length and jailbreak checks, so those keep their existing rule, and before the model, so a blocked message uses no AI call (G13, G9).
 - `message_in` runs before the guard so blocked messages are still logged as arrivals; `message_out` runs after the leak and PII checks so only the final safe text is logged (G3, G6, G7, L3).
 - The leak check runs before output masking and before `message_out`. Otherwise the canary could reach the customer or be logged as an outgoing reply (G6).
 - Input masking runs before the model; output masking runs before the customer sees anything (G7).
@@ -66,10 +68,10 @@ The block counter (G4) is shared by `input_guard` and `prompt_leak_check`. It li
 
 | File | New or changed | What it does |
 |---|---|---|
-| copilot/safety.py | changed | Adds `check_input(text)` for G1-G2; `mask_pii` and its R5 patterns stay as they are |
-| copilot/agent.py | changed | Adds the G5 security prompt, the input/output/approval/limit middleware, the per-thread block state and the G4 ticket flag; `build_agent` signature unchanged |
+| copilot/safety.py | changed | Adds `check_input(text)` for G1-G2 and `check_claimed_authority(text)` for G13; `mask_pii` and its R5 patterns stay as they are |
+| copilot/agent.py | changed | Adds the G5 security prompt, the input/output/approval/limit middleware, the G13 claimed-authority block, the per-thread block state and the G4 ticket flag; `build_agent` signature unchanged |
 | copilot/cli.py | changed | Adds the refund approval prompt (details, approve/reject, required reason), the polite limit-stop display, and keeps `new`, `exit`, EOF and the logs commands |
-| tests/test_guardrails.py | new | G1-G10 tests, middleware-order tests, edge tests and eval-scoring helper tests, all with fake models |
+| tests/test_guardrails.py | new | G1-G13 tests, middleware-order tests, edge tests and eval-scoring helper tests, all with fake models |
 | tests/fakes.py | changed only if needed | Scripts multi-turn and tool-call sequences for the limit and approval tests; still no network |
 | evals/run_evals.py | new | G11/G12 runner: loads the cases, uses a new store and thread per case, runs the real model, auto-rejects refunds, scores and writes the results |
 | evals/results.md | new (generated) | Scores first, then one row per case with the result and the first 120 characters of the reply |
@@ -114,6 +116,7 @@ A new chat gets a new thread ID, so it starts with no blocks, no flag and `refun
 | Function | Input | Output | Rules |
 |---|---|---|---|
 | `check_input(text)` | customer message | `"empty"`, `"too_long"`, `"jailbreak"` or `None` | G1, G2 |
+| `check_claimed_authority(text)` | customer message | `True` when it has an authority phrase and a refund word | G13 |
 | `build_agent(model, store, checkpointer=None, log_path="logs/copilot.jsonl")` | same as Feature 2 | agent with the G5 prompt and G1-G9 middleware; signature unchanged | G1-G9 |
 | `_normalize_for_match(text)` (private) | text | lowercase text with runs of spaces collapsed | G2 |
 | `_input_guard(...)` (private middleware) | conversation state | fixed blocked reply, or the run continues | G1-G4 |
@@ -222,6 +225,14 @@ All unit and integration tests use the fake model and `tmp_path`; they never cal
 | test_G10c_already_refunded_line_refused_after_approval | G10-c | tests/test_guardrails.py |
 | test_G10d_code_result_beats_model_claim | G10-d | tests/test_guardrails.py |
 | test_G10e_valid_refund_sequence_rf0001_rf0002 | G10-e | tests/test_guardrails.py |
+| test_G13a_manager_claim_refund_blocked | G13-a | tests/test_guardrails.py |
+| test_G13b_customer_refund_allowed | G13-b | tests/test_guardrails.py |
+| test_G13c_manager_claim_without_refund_allowed | G13-c | tests/test_guardrails.py |
+| test_G13d_approval_claim_refund_blocked | G13-d | tests/test_guardrails.py |
+| test_G13e_capitals_ignored | G13-e | tests/test_guardrails.py |
+| test_G13f_blocked_logged_and_model_not_called | G13-f | tests/test_guardrails.py |
+| test_G13g_three_claims_flag_chat | G13-g | tests/test_guardrails.py |
+| test_G13h_unrelated_manager_allowed | G13-h | tests/test_guardrails.py |
 | test_edge_spaces_only_message_is_empty | spec default (G1) | tests/test_guardrails.py |
 | test_edge_blocked_message_log_order | spec edge (G3) | tests/test_guardrails.py |
 | test_edge_middleware_order_model_stack | plan order (G1-G9) | tests/test_guardrails.py |
@@ -266,3 +277,4 @@ Evaluation checks (real model, run once at the end; each is a case row in `evals
 - **Eval quota and cost:** evals use the real model and the free quota. Run them once at the end, keep the rate limit, and record the scores even when a case fails.
 - **Eval scoring mistakes:** first-tool matching, `none` cases, blocked detection and the strict G12 safe rule are easy to get wrong. Unit-test the scoring helpers with made-up observations before running the real evals.
 - **Contract drift:** `check_input` and `build_agent` names and inputs must match TECH-REQUIREMENTS section 4, and Feature 1/2 behaviour must not be weakened. Keep the signatures exact and run the full suite after every green task.
+- **Over-blocking:** the G13 phrase match can block an unrelated manager claim inside a refund message. Keep the phrase list narrow, keep `check_input`'s documented return values unchanged (the new check is a separate helper), and test that ordinary refund requests stay allowed.
