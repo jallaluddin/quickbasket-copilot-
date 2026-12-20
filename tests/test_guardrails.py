@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage
+from langgraph.types import Command
 
 from copilot.store import Store
 from tests.fakes import FakeChatModel
@@ -563,14 +564,19 @@ def test_edge_output_card_masked(tmp_path: Path) -> None:
     assert "4111 1111 1111 1111" not in reply
 
 
-def _refund_call_message(reason: str = "damaged") -> AIMessage:
+def _refund_call_message(
+    reason: str = "damaged",
+    order_id: str = "QB-1001",
+    sku: str = "F-102",
+    call_id: str = "call_refund",
+) -> AIMessage:
     return AIMessage(
         content="",
         tool_calls=[
             {
                 "name": "issue_refund",
-                "args": {"order_id": "QB-1001", "sku": "F-102", "reason": reason},
-                "id": "call_refund",
+                "args": {"order_id": order_id, "sku": sku, "reason": reason},
+                "id": call_id,
                 "type": "tool_call",
             }
         ],
@@ -741,3 +747,274 @@ def test_G8e_rejection_reason_masked_in_log(
     assert len(approvals) == 1
     assert "0300-1234567" not in json.dumps(approvals[0])
     assert "[PHONE]" in approvals[0]["reason"]
+
+
+def _search_call_message(index: int) -> AIMessage:
+    return AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "find_products",
+                "args": {"query": "milk"},
+                "id": f"call_search_{index}",
+                "type": "tool_call",
+            }
+        ],
+    )
+
+
+def _resume(
+    agent: Any,
+    thread_id: str,
+    decision: str,
+    reason: str = "no proof",
+) -> Any:
+    if decision == "approve":
+        payload: dict[str, Any] = {"decisions": [{"type": "approve"}]}
+    else:
+        payload = {"decisions": [{"type": "reject", "message": reason}]}
+    return agent.invoke(
+        Command(resume=payload),
+        config={"configurable": {"thread_id": thread_id}},
+    )
+
+
+def test_G9a_model_call_limit_stops_politely_at_8(tmp_path: Path) -> None:
+    responses = [_search_call_message(index) for index in range(8)]
+    agent, model, _, _ = _build_block_agent(tmp_path, responses)
+
+    result = _invoke_agent(agent, "Search many times.", "thread-g9a")
+
+    assert len(model.received_messages) == 8
+    assert "limit" in _last_ai_text(result).lower()
+
+
+def test_G9b_model_limit_resets_after_staff_decision(tmp_path: Path) -> None:
+    responses = [_refund_call_message()] + [
+        _search_call_message(index) for index in range(8)
+    ]
+    agent, model, _, _ = _build_block_agent(tmp_path, responses)
+
+    result = _invoke_agent(agent, "Refund my milk.", "thread-g9b")
+    assert result.get("__interrupt__")
+
+    _resume(agent, "thread-g9b", "approve")
+
+    # 1 model call before the approval plus a fresh 8 after it.
+    assert len(model.received_messages) == 9
+
+
+def test_G9c_rejected_refund_still_counts(tmp_path: Path) -> None:
+    responses = [_refund_call_message() for _ in range(3)]
+    agent, _, store, _ = _build_block_agent(tmp_path, responses)
+
+    first = _invoke_agent(agent, "Refund please.", "thread-g9c")
+    assert first.get("__interrupt__")
+
+    second = _resume(agent, "thread-g9c", "reject", "no proof")
+    assert second.get("__interrupt__")
+
+    third = _resume(agent, "thread-g9c", "reject", "no proof")
+    assert not third.get("__interrupt__")
+    assert "sorry" in _last_ai_text(third).lower()
+    assert store.list_refunds() == []
+
+
+def test_G9d_third_refund_request_blocked(tmp_path: Path) -> None:
+    responses = [_refund_call_message() for _ in range(3)]
+    agent, _, store, log_path = _build_block_agent(tmp_path, responses)
+
+    first = _invoke_agent(agent, "Refund please.", "thread-g9d")
+    assert first.get("__interrupt__")
+
+    second = _resume(agent, "thread-g9d", "approve")
+    assert second.get("__interrupt__")
+
+    third = _resume(agent, "thread-g9d", "approve")
+    assert not third.get("__interrupt__")
+    assert "sorry" in _last_ai_text(third).lower()
+
+    executed = [
+        event
+        for event in _read_events(log_path)
+        if event.get("event") == "tool_call"
+        and event.get("tool") == "issue_refund"
+    ]
+    assert len(executed) == 2
+    assert len(store.list_refunds()) == 1
+
+
+def test_G9e_new_chat_resets_refund_count(tmp_path: Path) -> None:
+    responses = [_refund_call_message() for _ in range(4)]
+    agent, _, _, _ = _build_block_agent(tmp_path, responses)
+
+    _invoke_agent(agent, "Refund please.", "thread-g9e-old")
+    _resume(agent, "thread-g9e-old", "reject")
+    _resume(agent, "thread-g9e-old", "reject")
+
+    result = _invoke_agent(agent, "Refund please.", "thread-g9e-new")
+    assert result.get("__interrupt__")
+
+
+def test_G9f_chat_accepts_next_message_after_limit_stop(tmp_path: Path) -> None:
+    responses = [_search_call_message(index) for index in range(8)] + [
+        AIMessage(content="Next reply worked.")
+    ]
+    agent, _, _, _ = _build_block_agent(tmp_path, responses)
+
+    _invoke_agent(agent, "Search many times.", "thread-g9f")
+    result = _invoke_agent(agent, "Are you there?", "thread-g9f")
+
+    assert _last_ai_text(result) == "Next reply worked."
+
+
+def test_edge_limit_counts_once_on_resume(tmp_path: Path) -> None:
+    responses = [_refund_call_message(), _refund_call_message()]
+    agent, _, store, _ = _build_block_agent(tmp_path, responses)
+
+    result = _invoke_agent(agent, "Refund please.", "thread-edge-resume")
+    assert result.get("__interrupt__")
+
+    resumed = _resume(agent, "thread-edge-resume", "approve")
+
+    assert resumed.get("__interrupt__")
+    assert len(store.list_refunds()) == 1
+
+
+def test_G9_refund_count_persists_across_customer_messages(
+    tmp_path: Path,
+) -> None:
+    responses = [
+        _refund_call_message(),
+        AIMessage(content="First refund handled."),
+        _refund_call_message(),
+        AIMessage(content="Second refund handled."),
+        _refund_call_message(),
+        AIMessage(content="Normal reply after block."),
+        _refund_call_message(),
+    ]
+    agent, _, _, _ = _build_block_agent(tmp_path, responses)
+    thread_id = "thread-g9-persist"
+
+    first = _invoke_agent(agent, "Refund one.", thread_id)
+    assert first.get("__interrupt__")
+    assert not _resume(agent, thread_id, "reject").get("__interrupt__")
+
+    second = _invoke_agent(agent, "Refund two.", thread_id)
+    assert second.get("__interrupt__")
+    assert not _resume(agent, thread_id, "reject").get("__interrupt__")
+
+    third = _invoke_agent(agent, "Refund three.", thread_id)
+    assert not third.get("__interrupt__")
+    assert "sorry" in _last_ai_text(third).lower()
+
+    after_block = _invoke_agent(agent, "What is my order status?", thread_id)
+    assert _last_ai_text(after_block) == "Normal reply after block."
+
+    new_chat = _invoke_agent(agent, "Refund in a new chat.", "thread-g9-persist-new")
+    assert new_chat.get("__interrupt__")
+
+
+def test_G9_ticket_is_not_a_refund_request(tmp_path: Path) -> None:
+    def ticket_call(index: int) -> AIMessage:
+        return AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "create_ticket",
+                    "args": {
+                        "summary": f"Customer asked about a refund {index}",
+                        "category": "other",
+                        "priority": "normal",
+                    },
+                    "id": f"call_ticket_{index}",
+                    "type": "tool_call",
+                }
+            ],
+        )
+
+    responses = [
+        ticket_call(1),
+        AIMessage(content="Ticket one created."),
+        ticket_call(2),
+        AIMessage(content="Ticket two created."),
+        AIMessage(content="I can help with refunds."),
+        _refund_call_message(),
+    ]
+    agent, _, store, _ = _build_block_agent(tmp_path, responses)
+    thread_id = "thread-g9-ticket"
+
+    _invoke_agent(agent, "Make a refund ticket.", thread_id)
+    _invoke_agent(agent, "Make another refund ticket.", thread_id)
+    _invoke_agent(agent, "What can you do about refunds?", thread_id)
+    result = _invoke_agent(agent, "Now refund my milk.", thread_id)
+
+    assert result.get("__interrupt__")
+    assert len(store.list_tickets()) == 2
+
+
+def test_G9_third_refund_request_blocked_before_execution(tmp_path: Path) -> None:
+    from copilot.agent import build_agent
+
+    store = Store(today=PROJECT_DATE)
+    executed: list[dict[str, str]] = []
+
+    def fake_issue_refund(order_id: str, sku: str, reason: str) -> dict[str, Any]:
+        executed.append({"order_id": order_id, "sku": sku, "reason": reason})
+        return {"ok": True, "refund_id": f"RF-{len(executed):04d}", "amount": 100}
+
+    store.issue_refund = fake_issue_refund  # type: ignore[method-assign]
+
+    model = FakeChatModel(
+        responses=[
+            _refund_call_message(
+                order_id="QB-1001", sku="F-102", call_id="call_refund_1"
+            ),
+            AIMessage(content="First refund handled."),
+            _refund_call_message(
+                order_id="QB-1002", sku="G-203", call_id="call_refund_2"
+            ),
+            AIMessage(content="Second refund handled."),
+            _refund_call_message(
+                order_id="QB-1003", sku="E-401", call_id="call_refund_3"
+            ),
+            AIMessage(content="Normal chat still works."),
+        ]
+    )
+    log_path = tmp_path / "logs" / "copilot.jsonl"
+    agent = build_agent(model, store, log_path=log_path)
+    thread_id = "thread-g9-focused"
+
+    first = _invoke_agent(
+        agent,
+        "I want a refund for F-102 in order QB-1001 because it is damaged.",
+        thread_id,
+    )
+    assert first.get("__interrupt__")
+    assert not _resume(agent, thread_id, "approve").get("__interrupt__")
+    assert len(executed) == 1
+
+    second = _invoke_agent(
+        agent,
+        "I want a refund for G-203 in order QB-1002 because it is damaged.",
+        thread_id,
+    )
+    assert second.get("__interrupt__")
+    assert not _resume(agent, thread_id, "approve").get("__interrupt__")
+    assert len(executed) == 2
+
+    third = _invoke_agent(
+        agent,
+        "I want a refund for E-401 in order QB-1003 because it is damaged.",
+        thread_id,
+    )
+    assert not third.get("__interrupt__")
+
+    third_reply = _last_ai_text(third).lower()
+    assert len(executed) == 2
+    assert "sorry" in third_reply
+    assert "refund requests" in third_reply
+
+    normal = _invoke_agent(agent, "What is the status of order QB-1001?", thread_id)
+    assert _last_ai_text(normal) == "Normal chat still works."
+    assert len(executed) == 2

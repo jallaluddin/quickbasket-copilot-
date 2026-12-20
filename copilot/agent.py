@@ -9,11 +9,14 @@ from langchain.agents import create_agent
 from langchain.agents.middleware import (
     AgentState,
     HumanInTheLoopMiddleware,
+    ModelCallLimitMiddleware,
+    ToolCallLimitMiddleware,
     ToolErrorMiddleware,
     after_agent,
     after_model,
     before_agent,
     before_model,
+    hook_config,
 )
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
@@ -48,7 +51,45 @@ class _GuardrailState(AgentState[Any]):
     blocked_count: NotRequired[int]
     flagged: NotRequired[bool]
     flag_ticket_id: NotRequired[str]
-    refund_request_count: NotRequired[int]
+
+
+_MODEL_CALL_LIMIT = 8
+_REFUND_REQUEST_LIMIT = 2
+_MODEL_LIMIT_REPLY = (
+    "Sorry, I reached the limit for this message. "
+    "Please send a new message and I will continue helping you."
+)
+_REFUND_LIMIT_REPLY = (
+    "Sorry, I cannot process more refund requests in this chat. "
+    "Please start a new chat or contact support for further help."
+)
+
+
+class _PoliteModelCallLimit(ModelCallLimitMiddleware):
+    """Model call limit that ends the run with a polite QuickBasket reply."""
+
+    @hook_config(can_jump_to=["end"])
+    def before_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        update = super().before_model(state, runtime)
+        if update and update.get("jump_to") == "end":
+            update["messages"] = [AIMessage(content=_MODEL_LIMIT_REPLY)]
+        return update
+
+
+class _PoliteRefundLimit(ToolCallLimitMiddleware):
+    """Refund request limit that ends the chat with a polite QuickBasket reply."""
+
+    @hook_config(can_jump_to=["end"])
+    def after_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        update = super().after_model(state, runtime)
+        if update and update.get("jump_to") == "end":
+            update["messages"] = [
+                AIMessage(content=_REFUND_LIMIT_REPLY)
+                if isinstance(message, AIMessage)
+                else message
+                for message in update.get("messages", [])
+            ]
+        return update
 
 
 def _load_policies() -> str:
@@ -548,6 +589,15 @@ def build_agent(
             ),
             pii_output,
             prompt_leak_check,
+            _PoliteModelCallLimit(
+                run_limit=_MODEL_CALL_LIMIT,
+                exit_behavior="end",
+            ),
+            _PoliteRefundLimit(
+                tool_name="issue_refund",
+                thread_limit=_REFUND_REQUEST_LIMIT,
+                exit_behavior="end",
+            ),
             log_message_out,
             ToolErrorMiddleware(_tool_error_message),
         ],
