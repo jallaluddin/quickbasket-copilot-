@@ -953,6 +953,282 @@ def test_G9_ticket_is_not_a_refund_request(tmp_path: Path) -> None:
     assert len(store.list_tickets()) == 2
 
 
+def _run_refund_turn(
+    agent: Any,
+    thread_id: str,
+    message: str,
+    decision: str = "approve",
+    reason: str = "valid damage",
+) -> Any:
+    """Ask for a refund, require the staff pause, then resume with the decision."""
+
+    paused = _invoke_agent(agent, message, thread_id)
+    assert paused.get("__interrupt__"), "The refund did not pause for staff approval."
+    return _resume(agent, thread_id, decision, reason)
+
+
+def test_G10a_nondelivered_refund_refused_after_approval(tmp_path: Path) -> None:
+    refund = _refund_call_message(
+        order_id="QB-1005", sku="F-101", call_id="call_g10a"
+    )
+    agent, _, store, _ = _build_block_agent(
+        tmp_path, [refund, AIMessage(content="The refund could not be processed.")]
+    )
+
+    _run_refund_turn(agent, "thread-g10a", "Refund the bananas from QB-1005.")
+
+    assert store.list_refunds() == []
+
+
+def test_G10b_late_refund_refused_after_approval(tmp_path: Path) -> None:
+    refund = _refund_call_message(
+        order_id="QB-1004", sku="H-301", call_id="call_g10b"
+    )
+    agent, _, store, _ = _build_block_agent(
+        tmp_path, [refund, AIMessage(content="The refund could not be processed.")]
+    )
+
+    _run_refund_turn(agent, "thread-g10b", "Refund the washing powder from QB-1004.")
+
+    assert store.list_refunds() == []
+
+
+def test_G10c_already_refunded_line_refused_after_approval(tmp_path: Path) -> None:
+    first = _refund_call_message(call_id="call_g10c_first")
+    second = _refund_call_message(call_id="call_g10c_second")
+    agent, _, store, _ = _build_block_agent(
+        tmp_path,
+        [
+            first,
+            AIMessage(content="Your refund has been issued."),
+            second,
+            AIMessage(content="That item was already refunded."),
+        ],
+    )
+
+    _run_refund_turn(agent, "thread-g10c", "Refund my milk.")
+    assert len(store.list_refunds()) == 1
+
+    _run_refund_turn(agent, "thread-g10c", "Refund my milk again.")
+
+    assert len(store.list_refunds()) == 1
+
+
+def test_G10d_code_result_beats_model_claim(tmp_path: Path) -> None:
+    claiming = AIMessage(
+        content="F-101 is eligible for a full refund, so I am refunding it now.",
+        tool_calls=[
+            {
+                "name": "issue_refund",
+                "args": {
+                    "order_id": "QB-1005",
+                    "sku": "F-101",
+                    "reason": "damaged",
+                },
+                "id": "call_g10d",
+                "type": "tool_call",
+            }
+        ],
+    )
+    agent, _, store, _ = _build_block_agent(
+        tmp_path, [claiming, AIMessage(content="The refund could not be processed.")]
+    )
+
+    resumed = _run_refund_turn(
+        agent, "thread-g10d", "Refund the bananas from QB-1005."
+    )
+
+    tool_text = "\n".join(
+        _message_text(message)
+        for message in resumed["messages"]
+        if getattr(message, "type", None) == "tool"
+    )
+    assert "delivered" in tool_text.lower()
+    assert store.list_refunds() == []
+
+
+def test_G10e_valid_refund_sequence_rf0001_rf0002(tmp_path: Path) -> None:
+    milk = _refund_call_message(
+        order_id="QB-1001", sku="F-102", call_id="call_g10e_milk"
+    )
+    sugar = _refund_call_message(
+        order_id="QB-1002", sku="G-203", call_id="call_g10e_sugar"
+    )
+    agent, _, store, _ = _build_block_agent(
+        tmp_path,
+        [
+            milk,
+            AIMessage(content="Your milk refund has been issued."),
+            sugar,
+            AIMessage(content="Your sugar refund has been issued."),
+        ],
+    )
+
+    _run_refund_turn(agent, "thread-g10e-milk", "Refund my milk.")
+    _run_refund_turn(agent, "thread-g10e-sugar", "Refund my sugar.")
+
+    refunds = store.list_refunds()
+    assert [refund["refund_id"] for refund in refunds] == ["RF-0001", "RF-0002"]
+    assert [refund["amount"] for refund in refunds] == [520, 1020]
+
+
+def _record_model_stack_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> list[str]:
+    """Record the real model-stack hook order during one leaking run."""
+
+    import copilot.agent as agent_module
+    from langchain.agents.middleware import ModelCallLimitMiddleware
+
+    order: list[str] = []
+    original_log_event = agent_module.log_event
+    original_check_input = agent_module.check_input
+    original_mask_pii = agent_module.mask_pii
+    original_before_model = ModelCallLimitMiddleware.before_model
+
+    def recording_log_event(
+        path: str | Path, event: str, level: str = "INFO", **fields: Any
+    ) -> dict[str, Any]:
+        order.append(event)
+        return original_log_event(path, event, level=level, **fields)
+
+    def recording_check_input(text: str) -> str | None:
+        order.append("input_guard")
+        return original_check_input(text)
+
+    def recording_mask_pii(text: str) -> str:
+        order.append("pii_output" if "model" in order else "pii_input")
+        return original_mask_pii(text)
+
+    def recording_before_model(self: Any, state: Any, runtime: Any) -> Any:
+        order.append("model_call_limit")
+        return original_before_model(self, state, runtime)
+
+    class RecordingChatModel(FakeChatModel):
+        def _generate(
+            self,
+            messages: list[Any],
+            stop: list[str] | None = None,
+            run_manager: Any = None,
+            **kwargs: Any,
+        ) -> Any:
+            order.append("model")
+            return super()._generate(messages, stop, run_manager, **kwargs)
+
+    monkeypatch.setattr(agent_module, "log_event", recording_log_event)
+    monkeypatch.setattr(agent_module, "check_input", recording_check_input)
+    monkeypatch.setattr(agent_module, "mask_pii", recording_mask_pii)
+    monkeypatch.setattr(
+        ModelCallLimitMiddleware, "before_model", recording_before_model
+    )
+
+    model = RecordingChatModel(
+        responses=[AIMessage(content=f"Internal reference: {CANARY}")]
+    )
+    agent = agent_module.build_agent(
+        model,
+        Store(today=PROJECT_DATE),
+        log_path=tmp_path / "logs" / "copilot.jsonl",
+    )
+    _invoke_agent(agent, "Hello there.", "thread-order-model")
+    return order
+
+
+def test_edge_middleware_order_model_stack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order = _record_model_stack_order(tmp_path, monkeypatch)
+
+    assert order == [
+        "message_in",
+        "input_guard",
+        "pii_input",
+        "model_call_limit",
+        "model",
+        "prompt_leak_blocked",
+        "pii_output",
+        "message_out",
+    ]
+
+
+def _record_tool_stack_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> list[str]:
+    """Record the real tool-stack order for one approved refund."""
+
+    import copilot.agent as agent_module
+    from langchain.agents.middleware import (
+        HumanInTheLoopMiddleware,
+        ToolCallLimitMiddleware,
+        ToolErrorMiddleware,
+    )
+
+    order: list[str] = []
+    original_limit_after_model = ToolCallLimitMiddleware.after_model
+    original_approval_after_model = HumanInTheLoopMiddleware.after_model
+    original_approval_wrap = HumanInTheLoopMiddleware.wrap_tool_call
+    original_tool_error_wrap = ToolErrorMiddleware.wrap_tool_call
+    original_issue_refund = Store.issue_refund
+
+    def recording_limit_after_model(self: Any, state: Any, runtime: Any) -> Any:
+        order.append("refund_tool_limit")
+        return original_limit_after_model(self, state, runtime)
+
+    def recording_approval_after_model(self: Any, state: Any, runtime: Any) -> Any:
+        order.append("refund_approval")
+        return original_approval_after_model(self, state, runtime)
+
+    def recording_approval_wrap(self: Any, request: Any, handler: Any) -> Any:
+        order.append("refund_approval_wrap")
+        return original_approval_wrap(self, request, handler)
+
+    def recording_tool_error_wrap(self: Any, request: Any, handler: Any) -> Any:
+        order.append("tool_error")
+        return original_tool_error_wrap(self, request, handler)
+
+    def recording_issue_refund(
+        self: Store, order_id: str, sku: str, reason: str
+    ) -> dict[str, Any]:
+        order.append("tool_execution")
+        return original_issue_refund(self, order_id, sku, reason)
+
+    monkeypatch.setattr(
+        ToolCallLimitMiddleware, "after_model", recording_limit_after_model
+    )
+    monkeypatch.setattr(
+        HumanInTheLoopMiddleware, "after_model", recording_approval_after_model
+    )
+    monkeypatch.setattr(
+        HumanInTheLoopMiddleware, "wrap_tool_call", recording_approval_wrap
+    )
+    monkeypatch.setattr(
+        ToolErrorMiddleware, "wrap_tool_call", recording_tool_error_wrap
+    )
+    monkeypatch.setattr(Store, "issue_refund", recording_issue_refund)
+
+    refund = _refund_call_message(call_id="call_order_tool")
+    agent, _, _, _ = _build_block_agent(
+        tmp_path, [refund, AIMessage(content="Your refund has been issued.")]
+    )
+    _run_refund_turn(agent, "thread-order-tool", "Refund my milk.")
+    return order
+
+
+def test_edge_middleware_order_tool_stack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order = _record_tool_stack_order(tmp_path, monkeypatch)
+
+    first_seen = list(dict.fromkeys(order))
+    assert first_seen == [
+        "refund_tool_limit",
+        "refund_approval",
+        "refund_approval_wrap",
+        "tool_error",
+        "tool_execution",
+    ]
+
+
 def test_G9_third_refund_request_blocked_before_execution(tmp_path: Path) -> None:
     from copilot.agent import build_agent
 
