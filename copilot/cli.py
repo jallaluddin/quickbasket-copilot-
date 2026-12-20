@@ -3,12 +3,15 @@
 import argparse
 import json
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Sequence
 
+from langgraph.types import Command
+
 from copilot.agent import build_agent
 from copilot.config import get_model
-from copilot.logs import _sanitize_value, _secret_values, summarize_logs
+from copilot.logs import _sanitize_value, _secret_values, log_event, summarize_logs
 from copilot.store import Store
 
 DEFAULT_LOG_PATH = Path("logs/copilot.jsonl")
@@ -97,17 +100,17 @@ def _safe_display(value: Any) -> str:
     return json.dumps(sanitized, ensure_ascii=False)
 
 
-def _run_turn(agent: Any, message: str, thread_id: str) -> str | None:
-    """Stream one chat turn, showing tool steps and returning the final reply."""
+def _consume_updates(chunks: Iterable[Any]) -> tuple[str | None, tuple[Any, ...]]:
+    """Read update chunks, returning the last reply and any approval interrupts."""
 
-    config = {"configurable": {"thread_id": thread_id}}
     final_reply: str | None = None
-    for chunk in agent.stream(
-        {"messages": [{"role": "user", "content": message}]},
-        config=config,
-        stream_mode="updates",
-    ):
+    interrupts: tuple[Any, ...] = ()
+    for chunk in chunks:
         if not isinstance(chunk, dict):
+            continue
+        pending = chunk.get("__interrupt__")
+        if pending:
+            interrupts = tuple(pending)
             continue
         for update in chunk.values():
             if not isinstance(update, dict):
@@ -123,7 +126,102 @@ def _run_turn(agent: Any, message: str, thread_id: str) -> str | None:
                     text = _message_text(item)
                     if text.strip():
                         final_reply = text
-    return final_reply
+    return final_reply, interrupts
+
+
+def _read_decision() -> str | None:
+    """Ask for an approve or reject decision; None ends the turn."""
+
+    while True:
+        try:
+            answer = input("Decision (a = approve, r = reject): ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        if answer in {"a", "approve", "y", "yes"}:
+            return "approve"
+        if answer in {"r", "reject", "n", "no"}:
+            return "reject"
+        print("Please enter a = approve or r = reject.")
+
+
+def _read_reason() -> str | None:
+    """Ask for the required decision reason; None ends the turn."""
+
+    while True:
+        try:
+            reason = input("Reason: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        if reason:
+            return reason
+        print("A reason is required.")
+
+
+def _approval_prompt(
+    interrupts: Sequence[Any], thread_id: str
+) -> list[dict[str, str]] | None:
+    """Show each pending action and collect staff decisions with reasons."""
+
+    requests: list[dict[str, Any]] = []
+    for interrupt in interrupts:
+        value = getattr(interrupt, "value", None)
+        if isinstance(value, dict):
+            requests.extend(value.get("action_requests") or [])
+    if not requests:
+        return []
+
+    for request in requests:
+        description = request.get("description")
+        if description:
+            print(description)
+        else:
+            name = request.get("name", "")
+            args = _safe_display(request.get("args", {}))
+            print(f"Approval needed for {name}({args})")
+
+    decisions: list[dict[str, str]] = []
+    for request in requests:
+        decision = _read_decision()
+        if decision is None:
+            return None
+        reason = _read_reason()
+        if reason is None:
+            return None
+        log_event(
+            DEFAULT_LOG_PATH,
+            "approval",
+            thread_id=thread_id,
+            tool=str(request.get("name", "issue_refund")),
+            decision=decision,
+            reason=reason,
+        )
+        if decision == "reject":
+            decisions.append({"type": "reject", "message": reason})
+        else:
+            decisions.append({"type": "approve"})
+    return decisions
+
+
+def _run_turn(agent: Any, message: str, thread_id: str) -> str | None:
+    """Stream one chat turn, handling approval pauses, and return the final reply."""
+
+    config = {"configurable": {"thread_id": thread_id}}
+    stream_input: Any = {"messages": [{"role": "user", "content": message}]}
+    final_reply: str | None = None
+
+    while True:
+        reply, interrupts = _consume_updates(
+            agent.stream(stream_input, config=config, stream_mode="updates")
+        )
+        if reply is not None:
+            final_reply = reply
+        if not interrupts:
+            return final_reply
+
+        decisions = _approval_prompt(interrupts, thread_id)
+        if decisions is None:
+            return final_reply
+        stream_input = Command(resume={"decisions": decisions})
 
 
 def _run_chat_command() -> int:
