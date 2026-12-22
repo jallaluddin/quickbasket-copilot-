@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 from langchain_core.documents import Document
+from langchain_core.embeddings import Embeddings
 from qdrant_client import QdrantClient
 from qdrant_client.models import PointStruct
 
@@ -46,6 +47,32 @@ def _shared_overlap(left: str, right: str) -> int:
         if left.endswith(right[:size]):
             return size
     return 0
+
+
+class _RecordingEmbeddings(Embeddings):
+    """Wrap embeddings and remember every query text."""
+
+    def __init__(self, inner: Embeddings) -> None:
+        self.inner = inner
+        self.queries: list[str] = []
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return self.inner.embed_documents(texts)
+
+    def embed_query(self, text: str) -> list[float]:
+        self.queries.append(text)
+        return self.inner.embed_query(text)
+
+
+def _indexed_help(qdrant: QdrantClient) -> tuple[Embeddings, list[Document]]:
+    """Build the help index with fake embeddings and return them with the chunks."""
+
+    from copilot.knowledge import build_index, load_help_pages, split_pages
+
+    embeddings = fake_embeddings()
+    chunks = split_pages(load_help_pages())
+    build_index(qdrant, embeddings)
+    return embeddings, chunks
 
 
 def test_K1a_loads_one_document_per_md_page() -> None:
@@ -332,5 +359,166 @@ def test_K5c_rebuild_replaces_old_points(qdrant: QdrantClient) -> None:
     assert len(points) == second["chunks"]
     assert all(point.id != 999999 for point in points)
     assert all(point.payload.get("page_content") != "old chunk" for point in points)
+
+
+def test_K3b_search_embeds_query_with_the_same_model(
+    qdrant: QdrantClient,
+) -> None:
+    from copilot.knowledge import HelpSearch, build_index
+
+    embeddings = _RecordingEmbeddings(fake_embeddings())
+    build_index(qdrant, embeddings)
+    search = HelpSearch(qdrant, embeddings)
+
+    search.search("how long does a refund take")
+
+    assert embeddings.queries == ["how long does a refund take"]
+
+
+def test_K3c_exact_match_is_first_result_with_score_near_one(
+    qdrant: QdrantClient,
+) -> None:
+    from copilot.knowledge import HelpSearch
+
+    embeddings, chunks = _indexed_help(qdrant)
+    search = HelpSearch(qdrant, embeddings)
+
+    result = search.search(chunks[0].page_content)
+
+    assert result["found"] is True
+    assert result["results"][0]["text"] == chunks[0].page_content
+    assert result["results"][0]["score"] > 0.99
+
+
+def test_K6a_exact_chunk_query_is_first_result(qdrant: QdrantClient) -> None:
+    from copilot.knowledge import HelpSearch
+
+    embeddings, chunks = _indexed_help(qdrant)
+    chunk = chunks[0]
+    search = HelpSearch(qdrant, embeddings)
+
+    result = search.search(chunk.page_content)
+
+    first = result["results"][0]
+    assert first["text"] == chunk.page_content
+    assert first["source"] == chunk.metadata["source"]
+    assert first["file"] == chunk.metadata["file"]
+
+
+def test_K6b_at_most_three_results_best_first(qdrant: QdrantClient) -> None:
+    from copilot.knowledge import HelpSearch
+
+    embeddings, _ = _indexed_help(qdrant)
+    search = HelpSearch(qdrant, embeddings, min_score=-1.0)
+
+    result = search.search("How do refunds work?")
+
+    scores = [item["score"] for item in result["results"]]
+    assert 1 <= len(scores) <= 3
+    assert scores == sorted(scores, reverse=True)
+
+
+def test_K6c_result_keys_text_source_file_score(qdrant: QdrantClient) -> None:
+    from copilot.knowledge import HelpSearch
+
+    embeddings, chunks = _indexed_help(qdrant)
+    search = HelpSearch(qdrant, embeddings)
+
+    result = search.search(chunks[0].page_content)
+
+    assert result["results"]
+    for item in result["results"]:
+        assert set(item) == {"text", "source", "file", "score"}
+
+
+def test_K7a_below_cutoff_not_found_and_empty(qdrant: QdrantClient) -> None:
+    from copilot.knowledge import HelpSearch
+
+    embeddings, chunks = _indexed_help(qdrant)
+    search = HelpSearch(qdrant, embeddings, min_score=2.0)
+
+    result = search.search(chunks[0].page_content)
+
+    assert result["found"] is False
+    assert result["results"] == []
+    assert result["error"] is None
+
+
+def test_K7b_exact_match_at_default_cutoff_found(qdrant: QdrantClient) -> None:
+    from copilot.knowledge import HelpSearch
+
+    embeddings, chunks = _indexed_help(qdrant)
+    search = HelpSearch(qdrant, embeddings)
+
+    result = search.search(chunks[0].page_content)
+
+    assert result["found"] is True
+    assert result["results"]
+
+
+def test_K7c_exact_match_at_measured_cutoff_found(
+    qdrant: QdrantClient,
+) -> None:
+    from copilot.knowledge import HelpSearch
+
+    embeddings, chunks = _indexed_help(qdrant)
+    measured = HelpSearch(qdrant, embeddings, min_score=-1.0).search(
+        chunks[0].page_content
+    )
+    score = measured["results"][0]["score"]
+
+    result = HelpSearch(qdrant, embeddings, min_score=score).search(
+        chunks[0].page_content
+    )
+
+    assert result["found"] is True
+
+
+def test_K7d_not_found_is_not_an_error(qdrant: QdrantClient) -> None:
+    from copilot.knowledge import HelpSearch
+
+    embeddings, chunks = _indexed_help(qdrant)
+    search = HelpSearch(qdrant, embeddings, min_score=2.0)
+
+    result = search.search(chunks[0].page_content)
+
+    assert result["found"] is False
+    assert result["error"] is None
+
+
+def test_edge_empty_query_not_found(qdrant: QdrantClient) -> None:
+    from copilot.knowledge import HelpSearch
+
+    embeddings, _ = _indexed_help(qdrant)
+
+    result = HelpSearch(qdrant, embeddings).search("")
+
+    assert result["found"] is False
+    assert result["results"] == []
+    assert result["error"] is None
+
+
+def test_edge_local_folder_build_and_search(tmp_path: Path) -> None:
+    from copilot.knowledge import (
+        HelpSearch,
+        build_index,
+        load_help_pages,
+        split_pages,
+    )
+
+    client = QdrantClient(path=str(tmp_path / "qdrant_data"))
+    try:
+        embeddings = fake_embeddings()
+        chunks = split_pages(load_help_pages())
+        build_index(client, embeddings)
+
+        result = HelpSearch(client, embeddings).search(chunks[0].page_content)
+
+        assert result["found"] is True
+        assert result["results"][0]["text"] == chunks[0].page_content
+    finally:
+        client.close()
+
+
 
 
