@@ -1,9 +1,23 @@
 
 from typing import Any, Sequence
 
+from langchain_core.embeddings import DeterministicFakeEmbedding
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from qdrant_client import QdrantClient
+
+
+def fake_embeddings() -> DeterministicFakeEmbedding:
+    """Return deterministic 64-number embeddings for offline tests."""
+
+    return DeterministicFakeEmbedding(size=64)
+
+
+def memory_qdrant() -> QdrantClient:
+    """Return an in-memory Qdrant client for offline tests."""
+
+    return QdrantClient(":memory:")
 
 
 def _schema_summary(schema: Any) -> Any:
