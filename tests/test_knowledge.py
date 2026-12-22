@@ -1,10 +1,27 @@
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from langchain_core.documents import Document
+from qdrant_client import QdrantClient
+from qdrant_client.models import PointStruct
+
+from tests.fakes import fake_embeddings, memory_qdrant
 
 HELP_DIR = Path("data/help")
 _BLOCK = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+
+@pytest.fixture
+def qdrant() -> Iterator[QdrantClient]:
+    """An in-memory Qdrant client, always closed."""
+
+    client = memory_qdrant()
+    try:
+        yield client
+    finally:
+        client.close()
+
 
 
 def _page(
@@ -235,4 +252,85 @@ def test_edge_small_max_chars_keeps_overlap_valid() -> None:
     assert all(0 < len(chunk.page_content) <= 10 for chunk in chunks)
     for left, right in zip(chunks, chunks[1:]):
         assert _shared_overlap(left.page_content, right.page_content) > 0
+
+
+def test_K3a_every_chunk_is_stored_with_configured_dimension(
+    qdrant: QdrantClient,
+) -> None:
+    from copilot.knowledge import build_index
+
+    result = build_index(qdrant, fake_embeddings())
+
+    info = qdrant.get_collection("quickbasket_help")
+    assert info.config.params.vectors.size == 64
+
+    points, _ = qdrant.scroll(
+        collection_name="quickbasket_help", limit=1000, with_vectors=True
+    )
+    assert len(points) == result["chunks"]
+    assert all(len(point.vector) == 64 for point in points)
+
+
+def test_K4a_build_index_uses_given_collection(qdrant: QdrantClient) -> None:
+    from copilot.knowledge import build_index
+
+    build_index(qdrant, fake_embeddings(), collection="custom_help")
+
+    names = [collection.name for collection in qdrant.get_collections().collections]
+    assert "custom_help" in names
+    assert "quickbasket_help" not in names
+
+
+def test_K5a_build_index_returns_current_dataset_baseline(
+    qdrant: QdrantClient,
+) -> None:
+    from copilot.knowledge import build_index, load_help_pages, split_pages
+
+    result = build_index(qdrant, fake_embeddings())
+
+    expected_chunks = len(split_pages(load_help_pages()))
+    assert result["pages"] == 20
+    assert result["chunks"] == expected_chunks
+    assert result["chunks"] == 53
+
+
+def test_K5b_rebuild_twice_same_numbers_no_duplicates(
+    qdrant: QdrantClient,
+) -> None:
+    from copilot.knowledge import build_index
+
+    embeddings = fake_embeddings()
+    first = build_index(qdrant, embeddings)
+    first_count = qdrant.count("quickbasket_help").count
+    second = build_index(qdrant, embeddings)
+    second_count = qdrant.count("quickbasket_help").count
+
+    assert first == second
+    assert first_count == second_count == first["chunks"]
+
+
+def test_K5c_rebuild_replaces_old_points(qdrant: QdrantClient) -> None:
+    from copilot.knowledge import build_index
+
+    embeddings = fake_embeddings()
+    first = build_index(qdrant, embeddings)
+    qdrant.upsert(
+        collection_name="quickbasket_help",
+        points=[
+            PointStruct(
+                id=999999,
+                vector=[0.5] * 64,
+                payload={"page_content": "old chunk"},
+            )
+        ],
+    )
+
+    second = build_index(qdrant, embeddings)
+
+    points, _ = qdrant.scroll(collection_name="quickbasket_help", limit=1000)
+    assert second == first
+    assert len(points) == second["chunks"]
+    assert all(point.id != 999999 for point in points)
+    assert all(point.payload.get("page_content") != "old chunk" for point in points)
+
 
