@@ -60,6 +60,7 @@ All examples use the provided help pages.
 - K8-a: Given a Qdrant failure, when a question is searched, then the answer is "not found" with a clear error message and no crash.
 - K8-b: Given a missing collection, when a question is searched, then the answer is "not found" with a clear error message.
 - K8-c: Given a question that cannot be embedded, when it is searched, then the answer is "not found" with a clear error message and no crash.
+- K8-d: Given a collection that exists but cannot answer the query, when a question is searched, then the answer is "not found" with a clear error message and no crash.
 
 ## 5. Edge cases
 
@@ -76,6 +77,7 @@ All examples use the provided help pages.
 - When the best result is below the cutoff, no weak results are shown.
 - A rebuild after help pages change replaces the old chunks; no duplicates remain.
 - A local Qdrant folder that is locked by another process gives a clear error, not a crash.
+- A rebuild that fails (for example because Qdrant is unreachable) prints a clear message and exits without a traceback.
 - Two searches with different collections or clients never share results.
 
 ## 6. Not included
@@ -109,3 +111,4 @@ All examples use the provided help pages.
 - v1 (2026-12-22): first version covering K1-K8.
 - v2 (2026-12-22): review rewrite against the template: removed unsupported assumptions from the rules, kept them as documented defaults, and aligned the acceptance criteria with the existing feature contract.
 - v3 (2026-12-22): review clarifications: K2-a allows several chunks per long section, K7-c uses a measured score instead of assuming 0.99, K5-a is marked as a dataset baseline, and K8 now names indexing, vector-store and embedding failures.
+- v4 (2026-12-22): added K8-d for an existing but unusable index and an edge case for a failed rebuild.
