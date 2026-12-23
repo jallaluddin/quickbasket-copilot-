@@ -201,8 +201,9 @@ def build_index(
             f"{stats.dimension}, but the embeddings have {dimension}."
         )
 
-    client.delete(delete_all=True, namespace=HELP_NAMESPACE)
-    _wait_for_count(client, HELP_NAMESPACE, 0)
+    if _namespace_count(client, HELP_NAMESPACE) > 0:
+        client.delete(delete_all=True, namespace=HELP_NAMESPACE)
+        _wait_for_count(client, HELP_NAMESPACE, 0)
 
     store = PineconeVectorStore(
         index=client,

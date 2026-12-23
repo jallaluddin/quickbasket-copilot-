@@ -406,6 +406,10 @@ def test_K5g_rebuild_only_deletes_help_namespace() -> None:
 
     index = fake_pinecone_index()
     index.upsert(
+        vectors=[("old-help", [0.5] * 64, {"text": "old help chunk"})],
+        namespace=HELP_NAMESPACE,
+    )
+    index.upsert(
         vectors=[("keep-me", [1.0] * 64, {"text": "other namespace"})],
         namespace="other-app",
     )
@@ -413,6 +417,7 @@ def test_K5g_rebuild_only_deletes_help_namespace() -> None:
     build_index(index, fake_embeddings(), index_name="test-help-index")
 
     assert ("other-app", "keep-me") in index.vectors
+    assert (HELP_NAMESPACE, "old-help") not in index.vectors
     deletes = [call for call in index.calls if call["method"] == "delete"]
     assert deletes == [
         {"method": "delete", "namespace": HELP_NAMESPACE, "delete_all": True}
@@ -812,3 +817,43 @@ def test_edge_cli_rebuild_failure_prints_clear_error(
     assert "unreachable" in output
     assert sentinel not in output
     assert "Traceback" not in output
+
+
+def test_K5i_rebuild_skips_delete_when_help_namespace_is_empty() -> None:
+    from copilot.knowledge import HELP_NAMESPACE, build_index
+
+    index = fake_pinecone_index()
+    index.upsert(
+        vectors=[("other-vector", [1.0] * 64, {"text": "another app"})],
+        namespace="other-app",
+    )
+    start = len(index.calls)
+
+    result = build_index(index, fake_embeddings(), index_name="test-help-index")
+
+    rebuild_calls = index.calls[start:]
+    assert [call for call in rebuild_calls if call["method"] == "delete"] == []
+    assert ("other-app", "other-vector") in index.vectors
+    help_vectors = [key for key in index.vectors if key[0] == HELP_NAMESPACE]
+    assert len(help_vectors) == result["chunks"]
+
+
+def test_K5j_rebuild_deletes_when_help_namespace_has_vectors() -> None:
+    from copilot.knowledge import HELP_NAMESPACE, build_index
+
+    index = fake_pinecone_index()
+    index.upsert(
+        vectors=[("old-vector", [0.5] * 64, {"text": "old chunk"})],
+        namespace=HELP_NAMESPACE,
+    )
+    start = len(index.calls)
+
+    result = build_index(index, fake_embeddings(), index_name="test-help-index")
+
+    deletes = [call for call in index.calls[start:] if call["method"] == "delete"]
+    assert deletes == [
+        {"method": "delete", "namespace": HELP_NAMESPACE, "delete_all": True}
+    ]
+    assert (HELP_NAMESPACE, "old-vector") not in index.vectors
+    help_vectors = [key for key in index.vectors if key[0] == HELP_NAMESPACE]
+    assert len(help_vectors) == result["chunks"]
