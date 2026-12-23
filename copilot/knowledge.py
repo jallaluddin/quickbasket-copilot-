@@ -1,6 +1,7 @@
 import hashlib
 import time
 from pathlib import Path
+from typing import Any
 
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
@@ -211,3 +212,52 @@ def build_index(
     _wait_for_count(client, HELP_NAMESPACE, len(chunks))
     _verify_searchable(client, embeddings, chunks[0])
     return {"pages": len(pages), "chunks": len(chunks)}
+
+
+class HelpSearch:
+    """Search the help-center namespace of the dedicated Pinecone index."""
+
+    def __init__(
+        self,
+        client: Index,
+        embeddings: Embeddings,
+        index_name: str,
+        min_score: float = 0.6,
+    ) -> None:
+        self.client = client
+        self.embeddings = embeddings
+        self.index_name = index_name
+        self.min_score = min_score
+
+    def search(self, query: str) -> dict[str, Any]:
+        """Return the three best help chunks for a question, or not found."""
+
+        not_found: dict[str, Any] = {"found": False, "results": [], "error": None}
+        if not query.strip():
+            return not_found
+
+        store = PineconeVectorStore(
+            index=self.client,
+            embedding=self.embeddings,
+            namespace=HELP_NAMESPACE,
+        )
+        matches = store.similarity_search_with_score(query, k=3)
+
+        results: list[dict[str, Any]] = []
+        for document, score in matches:
+            metadata = document.metadata
+            text = metadata.pop("text", document.page_content)
+            results.append(
+                {
+                    "text": text,
+                    "source": metadata.get("source", ""),
+                    "file": metadata.get("file", ""),
+                    "score": score,
+                }
+            )
+
+        results.sort(key=lambda item: item["score"], reverse=True)
+        if not results or results[0]["score"] < self.min_score:
+            return not_found
+
+        return {"found": True, "results": results, "error": None}

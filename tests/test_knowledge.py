@@ -561,3 +561,202 @@ def test_K7b_exact_match_at_default_cutoff_found() -> None:
 
     assert result["found"] is True
     assert result["results"]
+
+
+def test_K6d_stored_metadata_is_flat_and_text_is_recovered() -> None:
+    from copilot.knowledge import HELP_NAMESPACE, HelpSearch
+
+    index = fake_pinecone_index()
+    embeddings, chunks = _indexed_help(index)
+    chunk = chunks[0]
+
+    stored = [
+        item["metadata"]
+        for (namespace, _), item in index.vectors.items()
+        if namespace == HELP_NAMESPACE
+    ]
+    assert stored
+    for metadata in stored:
+        assert {"text", "file", "title", "heading", "source"} <= set(metadata)
+        assert "metadata" not in metadata
+
+    result = HelpSearch(index, embeddings, index_name="test-help-index").search(
+        chunk.page_content
+    )
+
+    assert result["found"] is True
+    first = result["results"][0]
+    assert first["text"] == chunk.page_content
+    assert first["source"] == chunk.metadata["source"]
+    assert first["file"] == chunk.metadata["file"]
+    assert set(first) == {"text", "source", "file", "score"}
+
+
+def test_K7c_exact_match_at_measured_cutoff_found() -> None:
+    from copilot.knowledge import HelpSearch
+
+    index = fake_pinecone_index()
+    embeddings, chunks = _indexed_help(index)
+    query = chunks[0].page_content
+
+    measured = HelpSearch(
+        index, embeddings, index_name="test-help-index", min_score=-1.0
+    ).search(query)
+    best = measured["results"][0]
+    assert best["text"] == query
+
+    result = HelpSearch(
+        index, embeddings, index_name="test-help-index", min_score=best["score"]
+    ).search(query)
+
+    assert result["found"] is True
+    assert result["results"][0]["text"] == query
+
+
+def test_K7d_not_found_is_not_an_error() -> None:
+    from copilot.knowledge import HelpSearch
+
+    index = fake_pinecone_index()
+    embeddings, _ = _indexed_help(index)
+
+    result = HelpSearch(
+        index, embeddings, index_name="test-help-index", min_score=1.01
+    ).search("a question the help center never answers")
+
+    assert result["found"] is False
+    assert result["results"] == []
+    assert result["error"] is None
+
+
+def test_edge_empty_query_not_found() -> None:
+    from copilot.knowledge import HelpSearch
+
+    index = fake_pinecone_index()
+    embeddings, _ = _indexed_help(index)
+    calls_before = len(index.calls)
+
+    result = HelpSearch(index, embeddings, index_name="test-help-index").search("")
+
+    assert result["found"] is False
+    assert result["results"] == []
+    assert result["error"] is None
+    assert len(index.calls) == calls_before
+
+
+def test_K8a_pinecone_error_returns_clear_error_no_crash() -> None:
+    from copilot.knowledge import HelpSearch
+
+    index = fake_pinecone_index()
+    embeddings, _ = _indexed_help(index)
+    index.fail_on("query")
+
+    result = HelpSearch(index, embeddings, index_name="test-help-index").search(
+        "How do refunds work?"
+    )
+
+    assert result["found"] is False
+    assert result["results"] == []
+    assert isinstance(result["error"], str)
+    assert result["error"].startswith("Help search is not available:")
+
+
+def test_K8b_missing_index_returns_clear_error() -> None:
+    from copilot.knowledge import HelpSearch
+
+    index = fake_pinecone_index()
+
+    def missing_index_query(**kwargs: object) -> dict[str, object]:
+        raise RuntimeError("Index 'test-help-index' not found")
+
+    index.query = missing_index_query
+
+    result = HelpSearch(index, fake_embeddings(), index_name="test-help-index").search(
+        "How do refunds work?"
+    )
+
+    assert result["found"] is False
+    assert result["results"] == []
+    assert "not found" in (result["error"] or "").lower()
+
+
+class _FailingEmbeddings(Embeddings):
+    """Embeddings that fail every call, like an unreachable embedding service."""
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        raise RuntimeError("embedding service is unavailable")
+
+    def embed_query(self, text: str) -> list[float]:
+        raise RuntimeError("embedding service is unavailable")
+
+
+def test_K8c_embedding_error_returns_clear_error() -> None:
+    from copilot.knowledge import HelpSearch
+
+    result = HelpSearch(
+        fake_pinecone_index(),
+        _FailingEmbeddings(),
+        index_name="test-help-index",
+    ).search("How do refunds work?")
+
+    assert result["found"] is False
+    assert result["results"] == []
+    assert "embedding" in (result["error"] or "").lower()
+
+
+def test_K8d_broken_index_returns_clear_error() -> None:
+    from copilot.knowledge import HelpSearch
+
+    index = fake_pinecone_index()
+
+    def broken_query(**kwargs: object) -> dict[str, object]:
+        return {"matches": [{"id": "broken-vector", "score": 0.5}]}
+
+    index.query = broken_query
+
+    result = HelpSearch(index, fake_embeddings(), index_name="test-help-index").search(
+        "How do refunds work?"
+    )
+
+    assert result["found"] is False
+    assert result["results"] == []
+    assert result["error"]
+
+
+def test_K8e_ordinary_not_found_has_no_error() -> None:
+    from copilot.knowledge import HelpSearch
+
+    index = fake_pinecone_index()
+    embeddings, chunks = _indexed_help(index)
+
+    result = HelpSearch(
+        index, embeddings, index_name="test-help-index", min_score=2.0
+    ).search(chunks[0].page_content)
+
+    assert result["found"] is False
+    assert result["results"] == []
+    assert result["error"] is None
+
+
+def test_edge_error_text_redacts_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from copilot.knowledge import HelpSearch
+
+    sentinel = "sentinel-secret-value-123456"
+    monkeypatch.setenv("PINECONE_API_KEY", sentinel)
+
+    index = fake_pinecone_index()
+
+    def leaking_query(**kwargs: object) -> dict[str, object]:
+        raise RuntimeError(f"connection failed with key {sentinel}")
+
+    index.query = leaking_query
+
+    result = HelpSearch(index, fake_embeddings(), index_name="test-help-index").search(
+        "How do refunds work?"
+    )
+
+    assert result["found"] is False
+    assert result["results"] == []
+    assert result["error"]
+    assert sentinel not in result["error"]
