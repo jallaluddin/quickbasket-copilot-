@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import uuid
 from collections.abc import Iterable
 from pathlib import Path
@@ -10,8 +11,15 @@ from typing import Any, Sequence
 from langgraph.types import Command
 
 from copilot.agent import build_agent
-from copilot.config import get_model
-from copilot.logs import _sanitize_value, _secret_values, log_event, summarize_logs
+from copilot.config import get_embeddings, get_model, get_vector_client
+from copilot.knowledge import build_index
+from copilot.logs import (
+    _sanitize_text,
+    _sanitize_value,
+    _secret_values,
+    log_event,
+    summarize_logs,
+)
 from copilot.store import Store
 
 DEFAULT_LOG_PATH = Path("logs/copilot.jsonl")
@@ -254,6 +262,26 @@ def _run_chat_command() -> int:
     return 0
 
 
+def _run_rebuild_index_command() -> int:
+    """Rebuild the help index and print the page and chunk counts."""
+
+    try:
+        index_name = os.getenv("PINECONE_INDEX_NAME")
+        if not index_name:
+            raise ValueError("PINECONE_INDEX_NAME is missing from your .env file.")
+        result = build_index(
+            get_vector_client(), get_embeddings(), index_name=index_name
+        )
+    except Exception as exc:
+        reason = _sanitize_text(str(exc), _secret_values())
+        print(f"Rebuild failed: {reason[:300]}")
+        return 1
+
+    print(f"Pages: {result['pages']}")
+    print(f"Chunks: {result['chunks']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser."""
 
@@ -270,6 +298,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="Print only the last N log lines in a readable form.",
     )
+
+    subparsers.add_parser(
+        "rebuild-index",
+        help="Rebuild the help-center index from the Markdown help pages.",
+    )
     return parser
 
 
@@ -282,6 +315,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_chat_command()
     if args.command == "logs":
         return _run_logs_command(DEFAULT_LOG_PATH, args.last)
+    if args.command == "rebuild-index":
+        return _run_rebuild_index_command()
     parser.print_help()
     return 0
 

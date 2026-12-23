@@ -13,3 +13,7 @@ __pycache__/
 logs/
 
 .DS_Store
+
+# Phase 2: generated databases and vector storage
+db/
+qdrant_data/
