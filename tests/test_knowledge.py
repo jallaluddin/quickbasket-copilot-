@@ -760,3 +760,55 @@ def test_edge_error_text_redacts_secret(
     assert result["results"] == []
     assert result["error"]
     assert sentinel not in result["error"]
+
+
+def test_K5d_cli_rebuild_index_prints_counts(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import copilot.cli as cli
+    from copilot.knowledge import HELP_NAMESPACE, load_help_pages, split_pages
+
+    index = fake_pinecone_index()
+    embeddings = fake_embeddings()
+    monkeypatch.setattr(cli, "get_vector_client", lambda: index, raising=False)
+    monkeypatch.setattr(cli, "get_embeddings", lambda: embeddings, raising=False)
+    monkeypatch.setenv("PINECONE_INDEX_NAME", "test-help-index")
+
+    code = cli.main(["rebuild-index"])
+
+    output = capsys.readouterr().out
+    pages = load_help_pages()
+    chunks = split_pages(pages)
+    assert code == 0
+    assert f"Pages: {len(pages)}" in output
+    assert f"Chunks: {len(chunks)}" in output
+    stats = index.describe_index_stats()
+    assert stats.namespaces[HELP_NAMESPACE].vector_count == len(chunks)
+
+
+def test_edge_cli_rebuild_failure_prints_clear_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import copilot.cli as cli
+
+    sentinel = "cli-sentinel-secret-123456"
+    monkeypatch.setenv("PINECONE_API_KEY", sentinel)
+    monkeypatch.setenv("PINECONE_INDEX_NAME", "test-help-index")
+
+    def failing_client() -> object:
+        raise RuntimeError(f"Pinecone is unreachable for key {sentinel}")
+
+    monkeypatch.setattr(cli, "get_vector_client", failing_client, raising=False)
+    monkeypatch.setattr(cli, "get_embeddings", fake_embeddings, raising=False)
+
+    code = cli.main(["rebuild-index"])
+
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert code == 1
+    assert output.strip()
+    assert "unreachable" in output
+    assert sentinel not in output
+    assert "Traceback" not in output

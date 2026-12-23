@@ -9,6 +9,8 @@ from langchain_pinecone import PineconeVectorStore
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pinecone.db_data.index import Index
 
+from copilot.logs import _sanitize_text, _secret_values
+
 HELP_NAMESPACE = "quickbasket-help"
 _POLL_INTERVAL_SECONDS = 0.05
 _POLL_TIMEOUT_SECONDS = 10.0
@@ -214,6 +216,13 @@ def build_index(
     return {"pages": len(pages), "chunks": len(chunks)}
 
 
+def _error_text(exc: Exception) -> str:
+    """Describe a search failure without secrets or personal data."""
+
+    reason = _sanitize_text(str(exc), _secret_values())
+    return f"Help search is not available: {reason[:300]}"
+
+
 class HelpSearch:
     """Search the help-center namespace of the dedicated Pinecone index."""
 
@@ -236,12 +245,15 @@ class HelpSearch:
         if not query.strip():
             return not_found
 
-        store = PineconeVectorStore(
-            index=self.client,
-            embedding=self.embeddings,
-            namespace=HELP_NAMESPACE,
-        )
-        matches = store.similarity_search_with_score(query, k=3)
+        try:
+            store = PineconeVectorStore(
+                index=self.client,
+                embedding=self.embeddings,
+                namespace=HELP_NAMESPACE,
+            )
+            matches = store.similarity_search_with_score(query, k=3)
+        except Exception as exc:
+            return {"found": False, "results": [], "error": _error_text(exc)}
 
         results: list[dict[str, Any]] = []
         for document, score in matches:
