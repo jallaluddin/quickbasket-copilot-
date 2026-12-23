@@ -1,7 +1,16 @@
+import hashlib
+import time
 from pathlib import Path
 
 from langchain_core.documents import Document
+from langchain_core.embeddings import Embeddings
+from langchain_pinecone import PineconeVectorStore
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from pinecone.db_data.index import Index
+
+HELP_NAMESPACE = "quickbasket-help"
+_POLL_INTERVAL_SECONDS = 0.05
+_POLL_TIMEOUT_SECONDS = 10.0
 
 
 def load_help_pages(folder: str = "data/help") -> list[Document]:
@@ -94,3 +103,111 @@ def _page_sections(text: str, title: str) -> list[tuple[str, str]]:
     sections.append((heading, "\n".join(lines).strip()))
     return sections
 
+
+def _chunk_id(chunk: Document) -> str:
+    """Return a stable vector id for a chunk (file, heading and text)."""
+
+    key = "\x1f".join(
+        [
+            str(chunk.metadata.get("file", "")),
+            str(chunk.metadata.get("heading", "")),
+            chunk.page_content,
+        ]
+    )
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def _namespace_count(client: Index, namespace: str) -> int:
+    """Return how many vectors Pinecone reports in one namespace."""
+
+    stats = client.describe_index_stats()
+    namespaces = getattr(stats, "namespaces", None) or {}
+    summary = namespaces.get(namespace)
+    return 0 if summary is None else summary.vector_count
+
+
+def _wait_for_count(
+    client: Index,
+    namespace: str,
+    expected: int,
+    timeout: float = _POLL_TIMEOUT_SECONDS,
+) -> None:
+    """Poll until a namespace holds exactly `expected` vectors, or time out."""
+
+    deadline = time.monotonic() + timeout
+    while True:
+        count = _namespace_count(client, namespace)
+        if count == expected:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"Timed out waiting for namespace '{namespace}' to hold "
+                f"{expected} vectors (last count: {count})."
+            )
+        time.sleep(_POLL_INTERVAL_SECONDS)
+
+
+def _verify_searchable(
+    client: Index,
+    embeddings: Embeddings,
+    expected: Document,
+) -> None:
+    """Confirm the first new chunk can be found by a real search."""
+
+    store = PineconeVectorStore(
+        index=client,
+        embedding=embeddings,
+        namespace=HELP_NAMESPACE,
+    )
+    matches = store.similarity_search_with_score(expected.page_content, k=1)
+    if not matches:
+        raise RuntimeError(
+            "Rebuild verification failed: the newly indexed help chunk "
+            "was not found by search."
+        )
+
+    document, _ = matches[0]
+    if (
+        document.id != _chunk_id(expected)
+        or document.page_content != expected.page_content
+    ):
+        raise RuntimeError(
+            "Rebuild verification failed: search returned different content "
+            "than the newly indexed help chunk."
+        )
+
+
+def build_index(
+    client: Index,
+    embeddings: Embeddings,
+    index_name: str,
+    folder: str = "data/help",
+) -> dict[str, int]:
+    """Rebuild the help namespace of the dedicated Pinecone index."""
+
+    pages = load_help_pages(folder)
+    chunks = split_pages(pages)
+    if not chunks:
+        raise ValueError(f"No help chunks to index from {folder}.")
+
+    dimension = len(embeddings.embed_documents([chunks[0].page_content])[0])
+    stats = client.describe_index_stats()
+    if stats.dimension != dimension:
+        raise ValueError(
+            f"PINECONE_INDEX_NAME: the index '{index_name}' has dimension "
+            f"{stats.dimension}, but the embeddings have {dimension}."
+        )
+
+    client.delete(delete_all=True, namespace=HELP_NAMESPACE)
+    _wait_for_count(client, HELP_NAMESPACE, 0)
+
+    store = PineconeVectorStore(
+        index=client,
+        embedding=embeddings,
+        namespace=HELP_NAMESPACE,
+    )
+    store.add_documents(chunks, ids=[_chunk_id(chunk) for chunk in chunks])
+
+    _wait_for_count(client, HELP_NAMESPACE, len(chunks))
+    _verify_searchable(client, embeddings, chunks[0])
+    return {"pages": len(pages), "chunks": len(chunks)}

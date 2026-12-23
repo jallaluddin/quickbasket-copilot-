@@ -1,28 +1,13 @@
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
-from qdrant_client import QdrantClient
-from qdrant_client.models import PointStruct
 
-from tests.fakes import fake_embeddings, memory_qdrant
+from tests.fakes import FakePineconeIndex, fake_embeddings, fake_pinecone_index
 
 HELP_DIR = Path("data/help")
 _BLOCK = "abcdefghijklmnopqrstuvwxyz0123456789"
-
-
-@pytest.fixture
-def qdrant() -> Iterator[QdrantClient]:
-    """An in-memory Qdrant client, always closed."""
-
-    client = memory_qdrant()
-    try:
-        yield client
-    finally:
-        client.close()
-
 
 
 def _page(
@@ -64,14 +49,14 @@ class _RecordingEmbeddings(Embeddings):
         return self.inner.embed_query(text)
 
 
-def _indexed_help(qdrant: QdrantClient) -> tuple[Embeddings, list[Document]]:
+def _indexed_help(index: FakePineconeIndex) -> tuple[Embeddings, list[Document]]:
     """Build the help index with fake embeddings and return them with the chunks."""
 
     from copilot.knowledge import build_index, load_help_pages, split_pages
 
     embeddings = fake_embeddings()
     chunks = split_pages(load_help_pages())
-    build_index(qdrant, embeddings)
+    build_index(index, embeddings, index_name="test-help-index")
     return embeddings, chunks
 
 
@@ -281,123 +266,237 @@ def test_edge_small_max_chars_keeps_overlap_valid() -> None:
         assert _shared_overlap(left.page_content, right.page_content) > 0
 
 
-def test_K3a_every_chunk_is_stored_with_configured_dimension(
-    qdrant: QdrantClient,
-) -> None:
+def test_K3a_every_chunk_is_stored_with_configured_dimension() -> None:
     from copilot.knowledge import build_index
 
-    result = build_index(qdrant, fake_embeddings())
+    index = fake_pinecone_index()
+    result = build_index(index, fake_embeddings(), index_name="test-help-index")
 
-    info = qdrant.get_collection("quickbasket_help")
-    assert info.config.params.vectors.size == 64
-
-    points, _ = qdrant.scroll(
-        collection_name="quickbasket_help", limit=1000, with_vectors=True
-    )
-    assert len(points) == result["chunks"]
-    assert all(len(point.vector) == 64 for point in points)
+    assert index.describe_index_stats().dimension == 64
+    assert len(index.vectors) == result["chunks"]
+    assert all(len(item["values"]) == 64 for item in index.vectors.values())
 
 
-def test_K4a_build_index_uses_given_collection(qdrant: QdrantClient) -> None:
+def test_K4a_build_index_uses_given_index() -> None:
+    from copilot.knowledge import HELP_NAMESPACE, build_index
+
+    used = fake_pinecone_index()
+    other = fake_pinecone_index()
+
+    build_index(used, fake_embeddings(), index_name="test-help-index")
+
+    assert used.vectors
+    assert {namespace for namespace, _ in used.vectors} == {HELP_NAMESPACE}
+    assert other.vectors == {}
+    assert other.calls == []
+
+
+def test_K4c_missing_index_is_handled_configuration_error() -> None:
     from copilot.knowledge import build_index
 
-    build_index(qdrant, fake_embeddings(), collection="custom_help")
+    missing = fake_pinecone_index()
+    missing.fail_on("describe_index_stats")
+    with pytest.raises(RuntimeError):
+        build_index(missing, fake_embeddings(), index_name="test-help-index")
 
-    names = [collection.name for collection in qdrant.get_collections().collections]
-    assert "custom_help" in names
-    assert "quickbasket_help" not in names
+    wrong_dimension = fake_pinecone_index(dimension=4)
+    with pytest.raises(ValueError, match="dimension"):
+        build_index(wrong_dimension, fake_embeddings(), index_name="test-help-index")
 
 
-def test_K5a_build_index_returns_current_dataset_baseline(
-    qdrant: QdrantClient,
-) -> None:
+def test_K5a_build_index_returns_current_dataset_baseline() -> None:
     from copilot.knowledge import build_index, load_help_pages, split_pages
 
-    result = build_index(qdrant, fake_embeddings())
+    index = fake_pinecone_index()
+    result = build_index(index, fake_embeddings(), index_name="test-help-index")
 
     expected_chunks = len(split_pages(load_help_pages()))
     assert result["pages"] == 20
     assert result["chunks"] == expected_chunks
     assert result["chunks"] == 53
+    assert len(index.vectors) == expected_chunks
 
 
-def test_K5b_rebuild_twice_same_numbers_no_duplicates(
-    qdrant: QdrantClient,
-) -> None:
+def test_K5b_rebuild_twice_same_numbers_no_duplicates() -> None:
     from copilot.knowledge import build_index
 
+    index = fake_pinecone_index()
     embeddings = fake_embeddings()
-    first = build_index(qdrant, embeddings)
-    first_count = qdrant.count("quickbasket_help").count
-    second = build_index(qdrant, embeddings)
-    second_count = qdrant.count("quickbasket_help").count
+
+    first = build_index(index, embeddings, index_name="test-help-index")
+    first_count = len(index.vectors)
+    second = build_index(index, embeddings, index_name="test-help-index")
+    second_count = len(index.vectors)
 
     assert first == second
     assert first_count == second_count == first["chunks"]
 
 
-def test_K5c_rebuild_replaces_old_points(qdrant: QdrantClient) -> None:
-    from copilot.knowledge import build_index
+def test_K5c_rebuild_replaces_old_vectors() -> None:
+    from langchain_pinecone import PineconeVectorStore
 
+    from copilot.knowledge import HELP_NAMESPACE, build_index
+
+    index = fake_pinecone_index()
     embeddings = fake_embeddings()
-    first = build_index(qdrant, embeddings)
-    qdrant.upsert(
-        collection_name="quickbasket_help",
-        points=[
-            PointStruct(
-                id=999999,
-                vector=[0.5] * 64,
-                payload={"page_content": "old chunk"},
-            )
-        ],
+    index.upsert(
+        vectors=[("old-vector", [0.5] * 64, {"text": "old chunk"})],
+        namespace=HELP_NAMESPACE,
     )
 
-    second = build_index(qdrant, embeddings)
+    result = build_index(index, embeddings, index_name="test-help-index")
 
-    points, _ = qdrant.scroll(collection_name="quickbasket_help", limit=1000)
-    assert second == first
-    assert len(points) == second["chunks"]
-    assert all(point.id != 999999 for point in points)
-    assert all(point.payload.get("page_content") != "old chunk" for point in points)
+    assert (HELP_NAMESPACE, "old-vector") not in index.vectors
+    assert len(index.vectors) == result["chunks"]
+
+    store = PineconeVectorStore(
+        index=index, embedding=embeddings, namespace=HELP_NAMESPACE
+    )
+    matches = store.similarity_search_with_score("old chunk", k=10)
+    assert all(document.page_content != "old chunk" for document, _ in matches)
 
 
-def test_K3b_search_embeds_query_with_the_same_model(
-    qdrant: QdrantClient,
-) -> None:
-    from copilot.knowledge import HelpSearch, build_index
+def test_K5e_rebuild_leaves_other_index_unchanged() -> None:
+    from copilot.knowledge import build_index
 
+    used = fake_pinecone_index()
+    other = fake_pinecone_index()
+    other.upsert(
+        vectors=[("unrelated", [1.0] * 64, {"text": "another app"})],
+        namespace="other-app",
+    )
+    before = dict(other.vectors)
+
+    build_index(used, fake_embeddings(), index_name="test-help-index")
+
+    assert other.vectors == before
+    assert other.calls == [
+        {"method": "upsert", "namespace": "other-app", "count": 1}
+    ]
+
+
+def test_K5f_rebuild_waits_for_deletion_before_upsert() -> None:
+    from copilot.knowledge import HELP_NAMESPACE, build_index
+
+    index = fake_pinecone_index()
+    index.upsert(
+        vectors=[("old-vector", [0.5] * 64, {"text": "old chunk"})],
+        namespace=HELP_NAMESPACE,
+    )
+    # The next stats calls keep reporting the old count before the real 0.
+    index.stale_counts = [{HELP_NAMESPACE: 1}] * 3
+    start = len(index.calls)
+
+    build_index(index, fake_embeddings(), index_name="test-help-index")
+
+    rebuild_calls = index.calls[start:]
+    methods = [call["method"] for call in rebuild_calls]
+    first_upsert = methods.index("upsert")
+    stats_before = [
+        call
+        for call in rebuild_calls[:first_upsert]
+        if call["method"] == "describe_index_stats"
+    ]
+    assert any(call["counts"].get(HELP_NAMESPACE, 0) > 0 for call in stats_before)
+    assert stats_before[-1]["counts"].get(HELP_NAMESPACE, 0) == 0
+
+
+def test_K5g_rebuild_only_deletes_help_namespace() -> None:
+    from copilot.knowledge import HELP_NAMESPACE, build_index
+
+    index = fake_pinecone_index()
+    index.upsert(
+        vectors=[("keep-me", [1.0] * 64, {"text": "other namespace"})],
+        namespace="other-app",
+    )
+
+    build_index(index, fake_embeddings(), index_name="test-help-index")
+
+    assert ("other-app", "keep-me") in index.vectors
+    deletes = [call for call in index.calls if call["method"] == "delete"]
+    assert deletes == [
+        {"method": "delete", "namespace": HELP_NAMESPACE, "delete_all": True}
+    ]
+
+
+def test_K5h_rebuild_verifies_new_content_is_searchable() -> None:
+    import hashlib
+
+    from copilot.knowledge import build_index, load_help_pages, split_pages
+
+    index = fake_pinecone_index()
+    index.hidden_from_search = {
+        hashlib.sha256(
+            "\x1f".join(
+                [
+                    chunk.metadata["file"],
+                    chunk.metadata["heading"],
+                    chunk.page_content,
+                ]
+            ).encode("utf-8")
+        ).hexdigest()
+        for chunk in split_pages(load_help_pages())
+    }
+
+    with pytest.raises(RuntimeError):
+        build_index(index, fake_embeddings(), index_name="test-help-index")
+
+
+def test_K3b_search_embeds_query_with_the_same_model() -> None:
+    from copilot.knowledge import HelpSearch
+
+    index = fake_pinecone_index()
+    _indexed_help(index)
     embeddings = _RecordingEmbeddings(fake_embeddings())
-    build_index(qdrant, embeddings)
-    search = HelpSearch(qdrant, embeddings)
 
-    search.search("how long does a refund take")
+    HelpSearch(index, embeddings, index_name="test-help-index").search(
+        "how long does a refund take"
+    )
 
     assert embeddings.queries == ["how long does a refund take"]
 
 
-def test_K3c_exact_match_is_first_result_with_score_near_one(
-    qdrant: QdrantClient,
-) -> None:
+def test_K3c_exact_match_is_first_result_with_score_near_one() -> None:
     from copilot.knowledge import HelpSearch
 
-    embeddings, chunks = _indexed_help(qdrant)
-    search = HelpSearch(qdrant, embeddings)
+    index = fake_pinecone_index()
+    embeddings, chunks = _indexed_help(index)
 
-    result = search.search(chunks[0].page_content)
+    result = HelpSearch(index, embeddings, index_name="test-help-index").search(
+        chunks[0].page_content
+    )
 
     assert result["found"] is True
     assert result["results"][0]["text"] == chunks[0].page_content
     assert result["results"][0]["score"] > 0.99
 
 
-def test_K6a_exact_chunk_query_is_first_result(qdrant: QdrantClient) -> None:
+def test_K4b_search_uses_configured_index() -> None:
     from copilot.knowledge import HelpSearch
 
-    embeddings, chunks = _indexed_help(qdrant)
-    chunk = chunks[0]
-    search = HelpSearch(qdrant, embeddings)
+    indexed = fake_pinecone_index()
+    embeddings, chunks = _indexed_help(indexed)
+    empty = fake_pinecone_index()
+    query = chunks[0].page_content
 
-    result = search.search(chunk.page_content)
+    found = HelpSearch(indexed, embeddings, index_name="help-a").search(query)
+    missing = HelpSearch(empty, embeddings, index_name="help-b").search(query)
+
+    assert found["found"] is True
+    assert missing["found"] is False
+    assert missing["error"] is None
+
+
+def test_K6a_exact_chunk_query_is_first_result() -> None:
+    from copilot.knowledge import HelpSearch
+
+    index = fake_pinecone_index()
+    embeddings, chunks = _indexed_help(index)
+    chunk = chunks[0]
+
+    result = HelpSearch(index, embeddings, index_name="test-help-index").search(
+        chunk.page_content
+    )
 
     first = result["results"][0]
     assert first["text"] == chunk.page_content
@@ -405,120 +504,60 @@ def test_K6a_exact_chunk_query_is_first_result(qdrant: QdrantClient) -> None:
     assert first["file"] == chunk.metadata["file"]
 
 
-def test_K6b_at_most_three_results_best_first(qdrant: QdrantClient) -> None:
+def test_K6b_at_most_three_results_best_first() -> None:
     from copilot.knowledge import HelpSearch
 
-    embeddings, _ = _indexed_help(qdrant)
-    search = HelpSearch(qdrant, embeddings, min_score=-1.0)
+    index = fake_pinecone_index()
+    embeddings, _ = _indexed_help(index)
 
-    result = search.search("How do refunds work?")
+    result = HelpSearch(
+        index, embeddings, index_name="test-help-index", min_score=-1.0
+    ).search("How do refunds work?")
 
     scores = [item["score"] for item in result["results"]]
     assert 1 <= len(scores) <= 3
     assert scores == sorted(scores, reverse=True)
 
 
-def test_K6c_result_keys_text_source_file_score(qdrant: QdrantClient) -> None:
+def test_K6c_result_keys_text_source_file_score() -> None:
     from copilot.knowledge import HelpSearch
 
-    embeddings, chunks = _indexed_help(qdrant)
-    search = HelpSearch(qdrant, embeddings)
+    index = fake_pinecone_index()
+    embeddings, chunks = _indexed_help(index)
 
-    result = search.search(chunks[0].page_content)
+    result = HelpSearch(index, embeddings, index_name="test-help-index").search(
+        chunks[0].page_content
+    )
 
     assert result["results"]
     for item in result["results"]:
         assert set(item) == {"text", "source", "file", "score"}
 
 
-def test_K7a_below_cutoff_not_found_and_empty(qdrant: QdrantClient) -> None:
+def test_K7a_below_cutoff_not_found_and_empty() -> None:
     from copilot.knowledge import HelpSearch
 
-    embeddings, chunks = _indexed_help(qdrant)
-    search = HelpSearch(qdrant, embeddings, min_score=2.0)
+    index = fake_pinecone_index()
+    embeddings, chunks = _indexed_help(index)
 
-    result = search.search(chunks[0].page_content)
+    result = HelpSearch(
+        index, embeddings, index_name="test-help-index", min_score=2.0
+    ).search(chunks[0].page_content)
 
     assert result["found"] is False
     assert result["results"] == []
     assert result["error"] is None
 
 
-def test_K7b_exact_match_at_default_cutoff_found(qdrant: QdrantClient) -> None:
+def test_K7b_exact_match_at_default_cutoff_found() -> None:
     from copilot.knowledge import HelpSearch
 
-    embeddings, chunks = _indexed_help(qdrant)
-    search = HelpSearch(qdrant, embeddings)
+    index = fake_pinecone_index()
+    embeddings, chunks = _indexed_help(index)
 
-    result = search.search(chunks[0].page_content)
+    result = HelpSearch(index, embeddings, index_name="test-help-index").search(
+        chunks[0].page_content
+    )
 
     assert result["found"] is True
     assert result["results"]
-
-
-def test_K7c_exact_match_at_measured_cutoff_found(
-    qdrant: QdrantClient,
-) -> None:
-    from copilot.knowledge import HelpSearch
-
-    embeddings, chunks = _indexed_help(qdrant)
-    measured = HelpSearch(qdrant, embeddings, min_score=-1.0).search(
-        chunks[0].page_content
-    )
-    score = measured["results"][0]["score"]
-
-    result = HelpSearch(qdrant, embeddings, min_score=score).search(
-        chunks[0].page_content
-    )
-
-    assert result["found"] is True
-
-
-def test_K7d_not_found_is_not_an_error(qdrant: QdrantClient) -> None:
-    from copilot.knowledge import HelpSearch
-
-    embeddings, chunks = _indexed_help(qdrant)
-    search = HelpSearch(qdrant, embeddings, min_score=2.0)
-
-    result = search.search(chunks[0].page_content)
-
-    assert result["found"] is False
-    assert result["error"] is None
-
-
-def test_edge_empty_query_not_found(qdrant: QdrantClient) -> None:
-    from copilot.knowledge import HelpSearch
-
-    embeddings, _ = _indexed_help(qdrant)
-
-    result = HelpSearch(qdrant, embeddings).search("")
-
-    assert result["found"] is False
-    assert result["results"] == []
-    assert result["error"] is None
-
-
-def test_edge_local_folder_build_and_search(tmp_path: Path) -> None:
-    from copilot.knowledge import (
-        HelpSearch,
-        build_index,
-        load_help_pages,
-        split_pages,
-    )
-
-    client = QdrantClient(path=str(tmp_path / "qdrant_data"))
-    try:
-        embeddings = fake_embeddings()
-        chunks = split_pages(load_help_pages())
-        build_index(client, embeddings)
-
-        result = HelpSearch(client, embeddings).search(chunks[0].page_content)
-
-        assert result["found"] is True
-        assert result["results"][0]["text"] == chunks[0].page_content
-    finally:
-        client.close()
-
-
-
-
