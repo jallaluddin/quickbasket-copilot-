@@ -61,7 +61,7 @@ def get_embeddings() -> GoogleGenerativeAIEmbeddings:
     if not api_key:
         raise ValueError("GOOGLE_API_KEY is missing from your .env file.")
 
-    raw_dimension = os.getenv("EMBEDDING_DIM", "768")
+    raw_dimension = os.getenv("EMBEDDING_DIM", "1024")
     try:
         dimension = int(raw_dimension)
     except ValueError:
@@ -85,7 +85,7 @@ def get_vector_client() -> Index:
     if not index_name:
         raise ValueError("PINECONE_INDEX_NAME is missing from your .env file.")
 
-    raw_dimension = os.getenv("EMBEDDING_DIM", "768")
+    raw_dimension = os.getenv("EMBEDDING_DIM", "1024")
     try:
         dimension = int(raw_dimension)
     except ValueError:
