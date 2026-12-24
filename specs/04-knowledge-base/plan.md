@@ -27,7 +27,7 @@ The help center uses one namespace, `HELP_NAMESPACE = "quickbasket-help"`, for d
 | K2 | `split_pages` | Group by `## `, then `RecursiveCharacterTextSplitter` with `chunk_size=max_chars` and overlap `min(100, max_chars // 4)`. |
 | K3 | `get_embeddings`, `build_index`, `HelpSearch` | One embeddings object is passed to both indexing and search; `knowledge.py` never creates a model. |
 | K4 | `get_vector_client`, `build_index`, `HelpSearch` | `PINECONE_API_KEY` and `PINECONE_INDEX_NAME`; a dedicated index that already exists; the app connects, it never creates one. |
-| K5 | `build_index`, `rebuild-index` | Delete the help namespace, wait for it to report zero, upsert current chunks with stable IDs, verify count and searchability, then return and print the counts. |
+| K5 | `build_index`, `rebuild-index` | Check the help namespace first: if empty, skip deletion and zero-count polling; if populated, delete only the help namespace and wait for it to report zero. Then upsert current chunks with stable IDs, verify count and searchability, and return and print the counts. |
 | K6 | `HelpSearch.search` | Query with `k=3` in `HELP_NAMESPACE`, sort by score, map `text`, `source`, `file`, `score`. |
 | K7 | `HelpSearch.search` | Compare the best score to `min_score`; a score equal to the cutoff is found; an ordinary miss keeps `error` None. |
 | K8 | `HelpSearch.search` | Catch indexing, vector-store and embedding errors; return an error naming the failure and never raise. An ordinary miss has no error. |
@@ -46,7 +46,7 @@ The help center uses one namespace, `HELP_NAMESPACE = "quickbasket-help"`, for d
 | specs/04-knowledge-base/spec.md | unchanged | Approved input; no rule is changed here |
 | .env.example | changed | `PINECONE_API_KEY` and `PINECONE_INDEX_NAME` replace the old vector-store settings (P2) |
 | pyproject.toml, uv.lock | changed | `langchain-pinecone` (with the Pinecone SDK) replaces `langchain-qdrant` (P1) |
-| .gitignore | unchanged | Already ignores `db/` (P5); the stale vector-folder entry is harmless |
+| .gitignore | changed | Removes the obsolete vector-folder entry; still ignores `db/` (P5) |
 | data/help/ | unchanged | Read-only input |
 | copilot/store.py, copilot/safety.py, copilot/logs.py, copilot/agent.py | unchanged | Phase 1-3 behaviour and existing tests are preserved |
 
@@ -124,14 +124,14 @@ The counts are data-driven: `chunks` is always `len(split_pages(load_help_pages(
 
 Implementation notes (not new rules):
 
-- `get_embeddings` reads `EMBEDDING_MODEL`, `EMBEDDING_DIM` (default `768`) and `GOOGLE_API_KEY`. A missing model or key raises a clear `ValueError` naming the setting and never printing a value, like `get_model()`.
-- `get_vector_client` reads `PINECONE_API_KEY`, `PINECONE_INDEX_NAME` and `EMBEDDING_DIM` (default `768`). A missing key or name raises a clear `ValueError` naming the setting. It creates `Pinecone(api_key=...)`, calls `describe_index(PINECONE_INDEX_NAME)` and raises a clear configuration `ValueError` when the index is missing, has another dimension, or does not use cosine. It returns `Pinecone(api_key=...).Index(PINECONE_INDEX_NAME)`; no client is kept globally.
+- `get_embeddings` reads `EMBEDDING_MODEL`, `EMBEDDING_DIM` (default `1024`) and `GOOGLE_API_KEY`. A missing model or key raises a clear `ValueError` naming the setting and never printing a value, like `get_model()`.
+- `get_vector_client` reads `PINECONE_API_KEY`, `PINECONE_INDEX_NAME` and `EMBEDDING_DIM` (default `1024`). A missing key or name raises a clear `ValueError` naming the setting. It creates `Pinecone(api_key=...)`, calls `describe_index(PINECONE_INDEX_NAME)` and raises a clear configuration `ValueError` when the index is missing, has another dimension, or does not use cosine. It returns `Pinecone(api_key=...).Index(PINECONE_INDEX_NAME)`; no client is kept globally.
 - `rag` embeds one question, prints `Embedding length: N`, then calls `get_vector_client()` and `describe_index_stats()`. It prints `Pinecone OK` only when both work; a failure prints a clear message and returns 1.
 - `load_help_pages` uses `Path(folder).glob("*.md")` sorted by name, reads UTF-8, takes the first `# ` line as the title (file stem when absent), and keeps the page text unchanged. A missing folder raises a clear `FileNotFoundError`.
 - `split_pages` removes the title line, groups the remaining lines under each `## ` heading, and strips each body. A body longer than `max_chars` goes through `RecursiveCharacterTextSplitter(chunk_size=max_chars, chunk_overlap=overlap, separators=["\n\n", "\n", ". ", " ", ""])`, where `overlap = min(100, max_chars // 4)`. Text before the first heading uses the page title as its heading; empty bodies are skipped. Each chunk gets exactly `file`, `title`, `heading` and `source` (`f"{title} › {heading}"`).
 - `build_index` loads and splits, and stops with a clear `ValueError` when there are no chunks. It learns the vector size with one `embeddings.embed_documents([chunks[0].page_content])` and checks it against the index's reported dimension. It then:
-  1. calls `client.delete(delete_all=True, namespace=HELP_NAMESPACE)`;
-  2. polls the help namespace's vector count in `describe_index_stats()` until it is 0 (short sleep, timeout), because Pinecone deletion is asynchronous;
+  1. checks the `quickbasket-help` (`HELP_NAMESPACE`) namespace's vector count in `describe_index_stats()`;
+  2. if the namespace is populated, calls `client.delete(delete_all=True, namespace=HELP_NAMESPACE)` to delete vectors only from the help namespace and polls its count until it is 0 (short sleep, timeout), because Pinecone deletion is asynchronous; if the namespace is empty, skips deletion and the zero-count polling step;
   3. upserts with `PineconeVectorStore(index=client, embedding=embeddings, namespace=HELP_NAMESPACE).add_documents(chunks, ids=stable_ids)`, where each ID is a SHA-256 of file, heading and chunk text;
   4. polls the namespace count until it equals the number of chunks;
   5. verifies searchability: queries the namespace with the first newly indexed chunk text and confirms that the top match is the expected chunk (ID and text).
@@ -145,7 +145,7 @@ Implementation notes (not new rules):
 
 Terminal only.
 
-- `uv run python -m copilot.config rag`: prints `Embedding length: 768` (or `64` with fakes) and then `Pinecone OK`, or a clear error if the index cannot be reached or is misconfigured.
+- `uv run python -m copilot.config rag`: prints `Embedding length: 1024` (or `64` with fakes) and then `Pinecone OK`, or a clear error if the index cannot be reached or is misconfigured.
 - `uv run python -m copilot.cli rebuild-index`: prints `Pages: 20` and `Chunks: 53`; running it twice prints the same numbers.
 - No search screen in this feature: the `search_help` tool and the web chat are Features 5 and 7.
 
