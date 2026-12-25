@@ -177,6 +177,177 @@ def fake_pinecone_index(dimension: int = 64) -> FakePineconeIndex:
     return FakePineconeIndex(dimension=dimension)
 
 
+_TICKET_PRIORITIES = {
+    "not_found": "normal",
+    "asked_for_human": "normal",
+    "refund_review": "high",
+    "safety": "urgent",
+    "legal": "high",
+    "chat_flagged": "high",
+    "tool_error": "normal",
+}
+_PRIORITY_RANK = {"low": 0, "normal": 1, "high": 2, "urgent": 3}
+_PUBLIC_TICKET_FIELDS = (
+    "ticket_id",
+    "status",
+    "summary",
+    "order_id",
+    "staff_reply",
+)
+
+
+class FakeTicketDesk:
+    """Contract-compatible offline desk used until Feature 06 exists."""
+
+    def __init__(self) -> None:
+        self._tickets: list[dict[str, Any]] = []
+        self._next_ticket = 1
+        self.create_calls: list[dict[str, Any]] = []
+        self.for_customer_calls: list[str] = []
+        self.fail_create = False
+        self.fail_for_customer = False
+
+    def create(
+        self,
+        customer_id: str,
+        reason: str,
+        summary: str,
+        category: str = "other",
+        priority: str | None = None,
+        order_id: str | None = None,
+        chat_summary: str = "",
+        refund: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Create (or return an existing) open ticket using the desk contract."""
+
+        call = {
+            "customer_id": customer_id,
+            "reason": reason,
+            "summary": summary,
+            "category": category,
+            "priority": priority,
+            "order_id": order_id,
+            "chat_summary": chat_summary,
+            "refund": refund,
+        }
+        self.create_calls.append(call)
+        if self.fail_create:
+            raise ConnectionError("Fake ticket desk create failed")
+
+        for ticket in self._tickets:
+            if ticket["customer_id"] != customer_id or ticket["status"] != "open":
+                continue
+            same_order = (
+                order_id is not None and ticket["order_id"] == order_id
+            )
+            same_reason_without_order = (
+                order_id is None
+                and ticket["order_id"] is None
+                and ticket["reason"] == reason
+            )
+            if same_order or same_reason_without_order:
+                return {
+                    "ok": True,
+                    "ticket_id": ticket["ticket_id"],
+                    "status": ticket["status"],
+                    "existing": True,
+                }
+
+        default_priority = _TICKET_PRIORITIES.get(reason, "normal")
+        chosen_priority = default_priority
+        if priority in _PRIORITY_RANK:
+            if _PRIORITY_RANK[priority] > _PRIORITY_RANK[default_priority]:
+                chosen_priority = priority
+
+        ticket_id = f"T-{self._next_ticket:04d}"
+        self._next_ticket += 1
+        self._tickets.append(
+            {
+                "ticket_id": ticket_id,
+                "customer_id": customer_id,
+                "reason": reason,
+                "status": "open",
+                "summary": summary,
+                "order_id": order_id,
+                "category": category,
+                "priority": chosen_priority,
+                "staff_reply": "",
+                "chat_summary": chat_summary,
+                "refund": refund,
+            }
+        )
+        return {
+            "ok": True,
+            "ticket_id": ticket_id,
+            "status": "open",
+            "existing": False,
+        }
+
+    def for_customer(self, customer_id: str) -> list[dict[str, Any]]:
+        """Return only the five customer-visible fields for this customer."""
+
+        self.for_customer_calls.append(customer_id)
+        if self.fail_for_customer:
+            raise ConnectionError("Fake ticket desk lookup failed")
+        return [
+            {field: ticket[field] for field in _PUBLIC_TICKET_FIELDS}
+            for ticket in self._tickets
+            if ticket["customer_id"] == customer_id
+        ]
+
+
+def fake_detect_handover(text: str) -> str | None:
+    """Offline stand-in for Feature 06 handover detection."""
+
+    lowered = text.lower()
+    if any(
+        word in lowered
+        for word in ("unsafe", "danger", "threat", "emergency", "harass", "abuse")
+    ):
+        return "safety"
+    if any(word in lowered for word in ("lawyer", "legal", "court", "lawsuit")):
+        return "legal"
+    if any(
+        phrase in lowered
+        for phrase in (
+            "talk to a person",
+            "speak to a person",
+            "real person",
+            "human",
+            "representative",
+        )
+    ):
+        return "asked_for_human"
+    return None
+
+
+def ensure_fake_tickets_contract_if_missing() -> None:
+    """Install a test-only ticket contract module while Feature 06 is absent."""
+
+    import importlib
+    import sys
+    import types
+
+    try:
+        importlib.import_module("copilot.tickets")
+        return
+    except ModuleNotFoundError as error:
+        if error.name != "copilot.tickets":
+            raise
+
+    module = types.ModuleType("copilot.tickets")
+
+    class _UnavailableTicketDesk:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("Feature 06 TicketDesk is not available in tests.")
+
+    module.ticket_priorities = _TICKET_PRIORITIES  # type: ignore[attr-defined]
+    module.REASONS = _TICKET_PRIORITIES  # type: ignore[attr-defined]
+    module.detect_handover = fake_detect_handover  # type: ignore[attr-defined]
+    module.TicketDesk = _UnavailableTicketDesk  # type: ignore[attr-defined]
+    sys.modules["copilot.tickets"] = module
+
+
 def _schema_summary(schema: Any) -> Any:
     """Return a simple, JSON-friendly view of a tool argument schema."""
 
