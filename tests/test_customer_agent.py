@@ -508,7 +508,7 @@ def test_A7c_other_customer_refund_check_and_request_refused(
     assert other_check["eligible"] is False
     assert other_check["amount"] == 0
     assert other_check["message"] == "Order not found."
-    rendered_check = json.dumps(check_result["messages"], default=str)
+    rendered_check = json.dumps(_tool_messages(check_result), default=str)
     for forbidden in ("Sana Tariq", "Electric kettle", "6500", "Clifton", "E-401"):
         assert forbidden not in rendered_check
 
