@@ -262,5 +262,5 @@ def test_edge_logs_mask_phone_digits_and_never_log_tokens(
         assert "0300-1234567" not in event_text
         assert "03001234567" not in event_text
         assert "[PHONE]" in str(event.get("text", ""))
-        assert event.get("thread_id") == "C-101:chat-1"
+        assert event.get("thread_id") == "C-101:chat-pii"
         assert event.get("customer_id") == "C-101"

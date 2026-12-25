@@ -17,12 +17,15 @@ from copilot.config import (
     store_today,
 )
 from copilot.customer_agent import (
+    EXPECTED_DEPENDENCY_ERRORS,
+    ExpectedDependencyError,
     build_customer_agent,
     chat_once,
     check_login,
     load_customers,
 )
 from copilot.knowledge import HelpSearch
+from copilot.logs import log_event
 from copilot.store import Store
 
 _WRONG_LOGIN_DETAIL = "Wrong customer ID or digits."
@@ -33,6 +36,21 @@ _PUBLIC_TICKET_FIELDS = (
     "order_id",
     "staff_reply",
 )
+_TICKET_REPLY_SUFFIX = "Our team replies within 24 hours."
+_TICKET_PRIORITIES = {
+    "not_found": "normal",
+    "asked_for_human": "normal",
+    "refund_review": "high",
+    "safety": "urgent",
+    "legal": "high",
+    "chat_flagged": "high",
+    "tool_error": "normal",
+}
+_HANDOVER_SUMMARIES = {
+    "asked_for_human": "Customer asked for a human",
+    "safety": "Customer reported a safety concern",
+    "legal": "Customer requested legal help",
+}
 
 
 class LoginRequest(BaseModel):
@@ -118,6 +136,187 @@ def _public_ticket(ticket: dict[str, Any]) -> dict[str, Any]:
     return {field: ticket.get(field, "") for field in _PUBLIC_TICKET_FIELDS}
 
 
+def _attempted_customer_id(customer_id: Any) -> str | None:
+    """Return a submitted login ID for attempted-only warning logging."""
+
+    if customer_id is None:
+        return None
+    return customer_id if isinstance(customer_id, str) else str(customer_id)
+
+
+def _safe_error_text(error: Exception) -> str:
+    """Return a short sanitized error description for the log."""
+
+    return f"{type(error).__name__}: {error}"[:300]
+
+
+def _ticket_priority(reason: str, result: dict[str, Any]) -> str:
+    """Return the ticket priority for a log event."""
+
+    priority = result.get("priority")
+    if isinstance(priority, str) and priority:
+        return priority
+    return _TICKET_PRIORITIES.get(reason, "normal")
+
+
+def _log_ticket_event(
+    log_path: str | Path,
+    result: dict[str, Any],
+    customer_id: str,
+    thread_id: str,
+    reason: str,
+) -> None:
+    """Log a created ticket or an update to an existing ticket."""
+
+    ticket_id = result.get("ticket_id")
+    if not isinstance(ticket_id, str) or not ticket_id:
+        return
+    status = str(result.get("status", "open"))
+    if result.get("existing"):
+        log_event(
+            log_path,
+            "ticket_updated",
+            level="INFO",
+            customer_id=customer_id,
+            thread_id=thread_id,
+            ticket_id=ticket_id,
+            status=status,
+        )
+        return
+    log_event(
+        log_path,
+        "ticket_created",
+        level="INFO",
+        customer_id=customer_id,
+        thread_id=thread_id,
+        ticket_id=ticket_id,
+        reason=reason,
+        priority=_ticket_priority(reason, result),
+    )
+
+
+def _detect_handover(message: str) -> str | None:
+    """Call the Feature 06 handover detector when its contract is present."""
+
+    try:
+        from copilot.tickets import detect_handover
+    except ModuleNotFoundError as error:
+        if error.name == "copilot.tickets":
+            return None
+        raise
+    return detect_handover(message)
+
+
+def _append_ticket_suffix(
+    reply: str, ticket: dict[str, str]
+) -> str:
+    """End a reply with the ticket number, status and 24-hour promise."""
+
+    ticket_id = str(ticket.get("ticket_id", ""))
+    status = str(ticket.get("status", "open"))
+    base = reply.rstrip()
+    if (
+        base.endswith(_TICKET_REPLY_SUFFIX)
+        and ticket_id in base
+        and status in base
+    ):
+        return base
+    suffix = (
+        f"Ticket {ticket_id} ({status}). {_TICKET_REPLY_SUFFIX}"
+    )
+    return f"{base}\n\n{suffix}" if base else suffix
+
+
+def _safe_failure_result(
+    desk: Any,
+    log_path: str | Path,
+    customer_id: str,
+    thread_id: str,
+    error: Exception,
+    existing_ticket: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build a safe 200 response after an expected dependency failure."""
+
+    log_event(
+        log_path,
+        "error",
+        level="ERROR",
+        customer_id=customer_id,
+        thread_id=thread_id,
+        where="chat",
+        error=_safe_error_text(error),
+    )
+    ticket = existing_ticket
+    if ticket is None:
+        try:
+            created = desk.create(
+                customer_id=customer_id,
+                reason="tool_error",
+                summary=(
+                    "A QuickBasket service failed while handling a customer "
+                    "request"
+                ),
+            )
+        except EXPECTED_DEPENDENCY_ERRORS as ticket_error:
+            log_event(
+                log_path,
+                "error",
+                level="ERROR",
+                customer_id=customer_id,
+                thread_id=thread_id,
+                where="ticket_create",
+                error=_safe_error_text(ticket_error),
+            )
+            created = None
+        except Exception as ticket_error:
+            log_event(
+                log_path,
+                "error",
+                level="ERROR",
+                customer_id=customer_id,
+                thread_id=thread_id,
+                where="ticket_create",
+                error=_safe_error_text(ticket_error),
+            )
+            raise
+        if isinstance(created, dict) and created.get("ok"):
+            ticket = {
+                "ticket_id": str(created["ticket_id"]),
+                "status": str(created.get("status", "open")),
+            }
+            _log_ticket_event(
+                log_path, created, customer_id, thread_id, "tool_error"
+            )
+        elif isinstance(created, dict) and not created.get("ok"):
+            log_event(
+                log_path,
+                "error",
+                level="ERROR",
+                customer_id=customer_id,
+                thread_id=thread_id,
+                where="ticket_create",
+                error=str(
+                    created.get("error", "Ticket desk could not create a ticket.")
+                )[:300],
+            )
+
+    if ticket is not None:
+        reply = (
+            "Sorry, something went wrong while handling your request. "
+            "I have created a support ticket for our team."
+        )
+        return {
+            "reply": _append_ticket_suffix(reply, ticket),
+            "sources": [],
+            "ticket": ticket,
+        }
+    reply = (
+        "Sorry, something went wrong while handling your request. "
+        "I could not create a ticket right now. Please try again later."
+    )
+    return {"reply": reply, "sources": [], "ticket": None}
+
+
 def create_app(
     model: Any = None,
     store: Store | None = None,
@@ -186,6 +385,15 @@ def create_app(
         if not check_login(
             selected_customers, payload.customer_id, payload.last4
         ):
+            log_event(
+                log_path,
+                "login",
+                level="WARNING",
+                ok=False,
+                attempted_customer_id=_attempted_customer_id(
+                    payload.customer_id
+                ),
+            )
             raise HTTPException(
                 status_code=401, detail=_WRONG_LOGIN_DETAIL
             )
@@ -193,6 +401,13 @@ def create_app(
         record = selected_customers[customer_id]
         token = _new_token(sessions)
         sessions[token] = customer_id
+        log_event(
+            log_path,
+            "login",
+            level="INFO",
+            customer_id=customer_id,
+            ok=True,
+        )
         return {
             "token": token,
             "customer_id": customer_id,
@@ -217,14 +432,93 @@ def create_app(
         """Run one authenticated customer chat message."""
 
         customer_id, _ = session
-        result = chat_once(
-            agent, customer_id, payload.chat_id, payload.message
+        thread_id = f"{customer_id}:{payload.chat_id}"
+        handover_ticket: dict[str, str] | None = None
+        try:
+            handover_reason = _detect_handover(payload.message)
+            if handover_reason is not None:
+                created = selected_desk.create(
+                    customer_id=customer_id,
+                    reason=handover_reason,
+                    summary=_HANDOVER_SUMMARIES.get(
+                        handover_reason,
+                        "Customer requested support",
+                    ),
+                )
+                if not isinstance(created, dict) or not created.get("ok"):
+                    error_text = (
+                        created.get("error")
+                        if isinstance(created, dict)
+                        else "Ticket desk returned no result."
+                    )
+                    raise ExpectedDependencyError(
+                        str(error_text or "Ticket could not be created.")
+                    )
+                handover_ticket = {
+                    "ticket_id": str(created["ticket_id"]),
+                    "status": str(created.get("status", "open")),
+                }
+                log_event(
+                    log_path,
+                    "escalated",
+                    level="INFO",
+                    customer_id=customer_id,
+                    thread_id=thread_id,
+                    reason=handover_reason,
+                    ticket_id=handover_ticket["ticket_id"],
+                )
+                _log_ticket_event(
+                    log_path,
+                    created,
+                    customer_id,
+                    thread_id,
+                    handover_reason,
+                )
+            result = chat_once(
+                agent, customer_id, payload.chat_id, payload.message
+            )
+        except EXPECTED_DEPENDENCY_ERRORS as error:
+            result = _safe_failure_result(
+                selected_desk,
+                log_path,
+                customer_id,
+                thread_id,
+                error,
+                handover_ticket,
+            )
+        except Exception as error:
+            log_event(
+                log_path,
+                "error",
+                level="ERROR",
+                customer_id=customer_id,
+                thread_id=thread_id,
+                where="chat",
+                error=_safe_error_text(error),
+            )
+            raise
+
+        chat_ticket = result.get("ticket") if isinstance(result, dict) else None
+        ticket: dict[str, str] | None = None
+        selected = handover_ticket or chat_ticket
+        if isinstance(selected, dict) and selected.get("ticket_id"):
+            ticket = {
+                "ticket_id": str(selected["ticket_id"]),
+                "status": str(selected.get("status", "open")),
+            }
+        reply = str(result.get("reply", "")) if isinstance(result, dict) else ""
+        sources = (
+            list(result.get("sources") or [])
+            if isinstance(result, dict)
+            else []
         )
+        if ticket is not None:
+            reply = _append_ticket_suffix(reply, ticket)
         return {
             "chat_id": payload.chat_id,
-            "reply": result["reply"],
-            "sources": result["sources"],
-            "ticket": result["ticket"],
+            "reply": reply,
+            "sources": sources,
+            "ticket": ticket,
         }
 
     @app.get("/api/tickets")

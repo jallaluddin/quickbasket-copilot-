@@ -2,6 +2,7 @@
 
 import copy
 import json
+import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,6 +53,72 @@ _MODEL_LIMIT_REPLY = (
     "Sorry, I reached the limit for this message. "
     "Please send a new message and I will continue helping you."
 )
+_DEFAULT_TICKET_PRIORITIES = {
+    "not_found": "normal",
+    "asked_for_human": "normal",
+    "refund_review": "high",
+    "safety": "urgent",
+    "legal": "high",
+    "chat_flagged": "high",
+    "tool_error": "normal",
+}
+
+
+class ExpectedDependencyError(RuntimeError):
+    """An expected external or dependency failure that is safe to handle."""
+
+
+EXPECTED_DEPENDENCY_ERRORS = (
+    ExpectedDependencyError,
+    ConnectionError,
+    TimeoutError,
+    OSError,
+    RuntimeError,
+    sqlite3.Error,
+)
+
+
+def _ticket_priority(reason: str, result: dict[str, Any]) -> str:
+    """Return the ticket priority for a log event."""
+
+    priority = result.get("priority")
+    if isinstance(priority, str) and priority:
+        return priority
+    return _DEFAULT_TICKET_PRIORITIES.get(reason, "normal")
+
+
+def _log_ticket_event(
+    log_path: str | Path,
+    result: dict[str, Any],
+    customer_id: str,
+    thread_id: str | None,
+    reason: str,
+) -> None:
+    """Log a created ticket or an update to an existing ticket."""
+
+    ticket_id = result.get("ticket_id")
+    if not isinstance(ticket_id, str) or not ticket_id:
+        return
+    status = str(result.get("status", "open"))
+    if result.get("existing"):
+        _log_customer_event(
+            log_path,
+            "ticket_updated",
+            customer_id,
+            thread_id=thread_id,
+            ticket_id=ticket_id,
+            status=status,
+        )
+        return
+    _log_customer_event(
+        log_path,
+        "ticket_created",
+        customer_id,
+        thread_id=thread_id,
+        ticket_id=ticket_id,
+        reason=reason,
+        priority=_ticket_priority(reason, result),
+    )
 
 
 class _GuardrailState(AgentState[Any]):
@@ -487,6 +554,7 @@ def _build_tools(
         """
 
         customer_id = _runtime_customer_id(runtime)
+        thread_id = _thread_id_from_config(getattr(runtime, "config", None))
 
         def request() -> dict[str, Any]:
             canonical = _owns_order(customers, customer_id, order_id)
@@ -512,10 +580,19 @@ def _build_tools(
                             issued.get("error", "Refund could not be issued.")
                         ),
                     }
+                paid_amount = int(issued.get("amount", amount))
+                _log_customer_event(
+                    log_path,
+                    "refund_paid",
+                    customer_id,
+                    thread_id=thread_id,
+                    refund_id=str(issued["refund_id"]),
+                    amount=paid_amount,
+                )
                 return {
                     "result": "paid",
                     "refund_id": issued["refund_id"],
-                    "amount": issued.get("amount", amount),
+                    "amount": paid_amount,
                 }
 
             created = desk.create(
@@ -541,6 +618,14 @@ def _build_tools(
                         )
                     ),
                 }
+            _log_customer_event(
+                log_path,
+                "refund_ticket",
+                customer_id,
+                thread_id=thread_id,
+                ticket_id=str(created["ticket_id"]),
+                amount=amount,
+            )
             return {
                 "result": "ticket",
                 "ticket_id": created["ticket_id"],
@@ -572,6 +657,7 @@ def _build_tools(
         """
 
         customer_id = _runtime_customer_id(runtime)
+        thread_id = _thread_id_from_config(getattr(runtime, "config", None))
 
         def create() -> dict[str, Any]:
             clean_reason = reason.strip() if isinstance(reason, str) else ""
@@ -593,12 +679,21 @@ def _build_tools(
                     return {"ok": False, "error": "Order not found."}
                 clean_order_id = canonical
 
-            return desk.create(
+            created = desk.create(
                 customer_id=customer_id,
                 reason=clean_reason,
                 summary=summary,
                 order_id=clean_order_id,
             )
+            if isinstance(created, dict) and created.get("ok"):
+                _log_ticket_event(
+                    log_path,
+                    created,
+                    customer_id,
+                    thread_id,
+                    clean_reason,
+                )
+            return created
 
         result = _timed_tool_call(
             log_path,
@@ -823,6 +918,43 @@ def _extract_tool_results(
     return sources, ticket
 
 
+def _search_tool_error(turn_messages: list[Any]) -> str | None:
+    """Return a help-search dependency error from the current turn, if any."""
+
+    tool_names: dict[str, str] = {}
+    for message in turn_messages:
+        if isinstance(message, AIMessage) or getattr(
+            message, "type", None
+        ) == "ai":
+            for call in getattr(message, "tool_calls", None) or []:
+                if not isinstance(call, dict):
+                    continue
+                call_id = call.get("id")
+                name = call.get("name")
+                if isinstance(call_id, str) and isinstance(name, str):
+                    tool_names[call_id] = name
+
+    for message in turn_messages:
+        if not (
+            isinstance(message, ToolMessage)
+            or getattr(message, "type", None) == "tool"
+        ):
+            continue
+        name = getattr(message, "name", None)
+        if not isinstance(name, str) or not name:
+            call_id = getattr(message, "tool_call_id", None)
+            name = tool_names.get(call_id) if isinstance(call_id, str) else None
+        if name != "search_help":
+            continue
+        try:
+            data = json.loads(_message_text(message))
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(data, dict) and data.get("error"):
+            return str(data["error"])
+    return None
+
+
 def _reply_text(turn_messages: list[Any]) -> str:
     """Return the final AI reply text from the current turn."""
 
@@ -852,6 +984,9 @@ def chat_once(
     )
     messages = result.get("messages", []) if isinstance(result, dict) else []
     turn_messages = _current_turn_messages(messages)
+    search_error = _search_tool_error(turn_messages)
+    if search_error is not None:
+        raise ExpectedDependencyError(search_error)
     sources, ticket = _extract_tool_results(turn_messages)
     return {
         "reply": _reply_text(turn_messages),
