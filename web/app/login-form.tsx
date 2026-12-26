@@ -15,6 +15,9 @@ const RATE_LIMIT_MESSAGE =
   "Sorry, you have sent too many messages. Please try again in a few minutes.";
 const SESSION_EXPIRED_MESSAGE =
   "Sorry, your session has ended. Please log in again.";
+const TICKETS_ERROR_MESSAGE =
+  "Sorry, we could not load your tickets. Please try again.";
+const HANDOVER_MESSAGE = "I want to talk to a person";
 
 type Session = {
   token: string;
@@ -29,16 +32,35 @@ type LoginResponse = {
   detail?: unknown;
 };
 
+type Ticket = {
+  ticket_id: string;
+  status: string;
+};
+
+type PublicTicket = {
+  ticket_id: string;
+  status: string;
+  summary: string;
+  order_id: string | null;
+  staff_reply: string;
+};
+
 type ChatMessage = {
   id: number;
   role: "user" | "assistant";
   text: string;
   sources: string[];
+  ticket: Ticket | null;
 };
 
 type ChatResponse = {
   reply?: unknown;
   sources?: unknown;
+  ticket?: unknown;
+};
+
+type TicketsResponse = {
+  tickets?: unknown;
 };
 
 function readLoginResponse(value: unknown): LoginResponse {
@@ -65,6 +87,72 @@ function readChatSources(value: unknown): string[] {
   );
 }
 
+function readChatTicket(value: unknown): Ticket | null {
+  if (typeof value !== "object" || value === null) {
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.ticket_id !== "string" ||
+    !record.ticket_id.trim() ||
+    typeof record.status !== "string" ||
+    !record.status.trim()
+  ) {
+    return null;
+  }
+  return {
+    ticket_id: record.ticket_id,
+    status: record.status,
+  };
+}
+
+function readTicketsResponse(value: unknown): TicketsResponse {
+  if (typeof value !== "object" || value === null) {
+    return {};
+  }
+  return value as TicketsResponse;
+}
+
+function readPublicTicket(value: unknown): PublicTicket | null {
+  if (typeof value !== "object" || value === null) {
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.ticket_id !== "string" ||
+    !record.ticket_id.trim() ||
+    typeof record.status !== "string" ||
+    !record.status.trim()
+  ) {
+    return null;
+  }
+  return {
+    ticket_id: record.ticket_id,
+    status: record.status,
+    summary: typeof record.summary === "string" ? record.summary : "",
+    order_id:
+      typeof record.order_id === "string" && record.order_id.trim()
+        ? record.order_id
+        : null,
+    staff_reply:
+      typeof record.staff_reply === "string" ? record.staff_reply : "",
+  };
+}
+
+function readPublicTickets(value: unknown): PublicTicket[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const tickets: PublicTicket[] = [];
+  for (const item of value) {
+    const ticket = readPublicTicket(item);
+    if (ticket !== null) {
+      tickets.push(ticket);
+    }
+  }
+  return tickets;
+}
+
 function normalizeMessage(message: string): string {
   return message.trim();
 }
@@ -79,6 +167,112 @@ function createChatId(): string {
   return `chat-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
+function TicketPanel({ ticket }: { ticket: Ticket }) {
+  return (
+    <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2">
+      <p className="text-xs font-semibold uppercase tracking-wide text-emerald-700">
+        Support ticket
+      </p>
+      <p className="mt-1 text-sm text-emerald-900">
+        <span className="font-semibold">{ticket.ticket_id}</span>
+        <span> · </span>
+        <span>{ticket.status}</span>
+      </p>
+    </div>
+  );
+}
+
+function TicketsPanel({
+  tickets,
+  loaded,
+  loading,
+  error,
+}: {
+  tickets: PublicTicket[];
+  loaded: boolean;
+  loading: boolean;
+  error: string | null;
+}) {
+  return (
+    <section
+      aria-labelledby="tickets-title"
+      className="mt-6 rounded-2xl border border-slate-200 bg-slate-50 p-4"
+    >
+      <h2
+        id="tickets-title"
+        className="text-lg font-semibold tracking-tight text-slate-900"
+      >
+        My tickets
+      </h2>
+
+      {loading ? (
+        <p
+          role="status"
+          className="mt-4 text-sm leading-6 text-slate-600"
+        >
+          Loading tickets…
+        </p>
+      ) : null}
+
+      {error ? (
+        <p
+          role="alert"
+          aria-live="assertive"
+          className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm leading-6 text-rose-800"
+        >
+          {error}
+        </p>
+      ) : null}
+
+      {!loading && !error && loaded && tickets.length === 0 ? (
+        <p className="mt-4 text-sm leading-6 text-slate-600">
+          You have no support tickets yet.
+        </p>
+      ) : null}
+
+      {tickets.length > 0 ? (
+        <ul className="mt-4 space-y-3">
+          {tickets.map((ticket) => (
+            <li
+              key={ticket.ticket_id}
+              className="rounded-xl border border-slate-200 bg-white p-4 text-sm leading-6 text-slate-800"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-semibold text-slate-900">
+                  {ticket.ticket_id}
+                </p>
+                <p className="rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-emerald-800">
+                  {ticket.status}
+                </p>
+              </div>
+              <p className="mt-2 break-words text-slate-800">
+                {ticket.summary}
+              </p>
+              {ticket.order_id ? (
+                <p className="mt-1 break-words text-xs text-slate-600">
+                  Order: {ticket.order_id}
+                </p>
+              ) : null}
+              <div className="mt-3 border-t border-slate-200 pt-3">
+                <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  Staff reply
+                </p>
+                {ticket.staff_reply ? (
+                  <p className="mt-1 break-words whitespace-pre-wrap text-slate-800">
+                    {ticket.staff_reply}
+                  </p>
+                ) : (
+                  <p className="mt-1 text-slate-600">No staff reply yet</p>
+                )}
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </section>
+  );
+}
+
 function ChatScreen({
   session,
   onLogout,
@@ -91,15 +285,19 @@ function ChatScreen({
   const [draft, setDraft] = useState("");
   const [chatError, setChatError] = useState<string | null>(null);
   const [isSending, setIsSending] = useState(false);
+  const [showTickets, setShowTickets] = useState(false);
+  const [tickets, setTickets] = useState<PublicTicket[]>([]);
+  const [ticketsLoaded, setTicketsLoaded] = useState(false);
+  const [isLoadingTickets, setIsLoadingTickets] = useState(false);
+  const [ticketsError, setTicketsError] = useState<string | null>(null);
   const nextMessageId = useRef(1);
 
-  async function handleSend(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function sendMessage(rawMessage: string) {
     if (isSending) {
       return;
     }
 
-    const trimmedMessage = normalizeMessage(draft);
+    const trimmedMessage = normalizeMessage(rawMessage);
     if (!trimmedMessage) {
       setChatError(EMPTY_MESSAGE_ERROR);
       return;
@@ -107,13 +305,13 @@ function ChatScreen({
 
     setChatError(null);
     setIsSending(true);
-    setDraft("");
 
     const userMessage: ChatMessage = {
       id: nextMessageId.current,
       role: "user",
       text: trimmedMessage,
       sources: [],
+      ticket: null,
     };
     nextMessageId.current += 1;
     setMessages((current) => [...current, userMessage]);
@@ -158,6 +356,7 @@ function ChatScreen({
         role: "assistant",
         text: replyText,
         sources: nextSources,
+        ticket: readChatTicket(payload.ticket),
       };
       nextMessageId.current += 1;
       setMessages((current) => [...current, assistantMessage]);
@@ -166,6 +365,67 @@ function ChatScreen({
     } finally {
       setIsSending(false);
     }
+  }
+
+  async function handleSend(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (isSending) {
+      return;
+    }
+
+    const trimmedMessage = normalizeMessage(draft);
+    if (!trimmedMessage) {
+      setChatError(EMPTY_MESSAGE_ERROR);
+      return;
+    }
+
+    setDraft("");
+    await sendMessage(trimmedMessage);
+  }
+
+  async function loadTickets() {
+    if (isLoadingTickets) {
+      return;
+    }
+
+    setIsLoadingTickets(true);
+    setTicketsError(null);
+    try {
+      const response = await fetch("/api/tickets", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${session.token}` },
+      });
+      const payload = readTicketsResponse(
+        await response.json().catch(() => ({})),
+      );
+      if (response.status === 401) {
+        setTicketsError(SESSION_EXPIRED_MESSAGE);
+        return;
+      }
+      if (!response.ok) {
+        setTicketsError(TICKETS_ERROR_MESSAGE);
+        return;
+      }
+      setTickets(readPublicTickets(payload.tickets));
+      setTicketsLoaded(true);
+    } catch {
+      setTicketsError(TICKETS_ERROR_MESSAGE);
+    } finally {
+      setIsLoadingTickets(false);
+    }
+  }
+
+  async function handleShowTickets() {
+    setShowTickets(true);
+    await loadTickets();
+  }
+
+  async function handleTalkToPerson() {
+    if (isSending) {
+      return;
+    }
+    setShowTickets(false);
+    await sendMessage(HANDOVER_MESSAGE);
   }
 
   return (
@@ -199,6 +459,42 @@ function ChatScreen({
         </button>
       </header>
 
+      <div className="mt-4 flex flex-wrap gap-2">
+        <button
+          type="button"
+          onClick={() => {
+            void handleTalkToPerson();
+          }}
+          disabled={isSending}
+          className="flex min-h-12 items-center justify-center rounded-xl border border-emerald-700 bg-emerald-50 px-4 py-2 text-sm font-semibold text-emerald-900 transition hover:bg-emerald-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          Talk to a person
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            if (showTickets) {
+              setShowTickets(false);
+              return;
+            }
+            void handleShowTickets();
+          }}
+          disabled={!showTickets && isLoadingTickets}
+          className="flex min-h-12 items-center justify-center rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-800 transition hover:border-slate-400 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          {showTickets ? "Back to chat" : "My tickets"}
+        </button>
+      </div>
+
+      {showTickets ? (
+        <TicketsPanel
+          tickets={tickets}
+          loaded={ticketsLoaded}
+          loading={isLoadingTickets}
+          error={ticketsError}
+        />
+      ) : (
+        <>
       <div
         role="log"
         aria-live="polite"
@@ -238,6 +534,9 @@ function ChatScreen({
                     ))}
                   </ul>
                 </div>
+              ) : null}
+              {message.ticket ? (
+                <TicketPanel ticket={message.ticket} />
               ) : null}
             </article>
           ))
@@ -289,6 +588,8 @@ function ChatScreen({
           {isSending ? "Sending…" : "Send"}
         </button>
       </form>
+        </>
+      )}
     </section>
   );
 }
