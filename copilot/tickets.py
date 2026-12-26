@@ -125,7 +125,7 @@ CREATE TABLE IF NOT EXISTS refunds (
     amount INTEGER NOT NULL,
     refund_reason TEXT NOT NULL,
     line_refunded INTEGER DEFAULT 0,
-    refund_id TEXT DEFAULT ''
+    refund_id TEXT
 )
 """
 _COUNTER_TABLE = """
@@ -331,6 +331,75 @@ class TicketDesk:
 
         now = _now()
         with self._lock:
+            # --- Duplicate detection (T7) ---
+            existing_ticket_id: str | None = None
+            if reason == "refund_review" and refund is not None:
+                # Refund duplicate: same customer + order + SKU (case-insensitive)
+                sku_normalized = str(refund.get("sku", "")).strip().upper()
+                row = self._db.execute(
+                    """
+                    SELECT t.ticket_id FROM tickets t
+                    JOIN refunds r ON r.ticket_id = t.ticket_id
+                    WHERE t.customer_id = ? AND t.order_id = ?
+                      AND UPPER(r.sku) = ?
+                      AND t.status NOT IN ('resolved', 'closed')
+                    """,
+                    (customer_id, canonical_order_id, sku_normalized),
+                ).fetchone()
+                if row is not None:
+                    existing_ticket_id = str(row["ticket_id"])
+            elif canonical_order_id is not None:
+                # Ordinary ticket with order ID: same customer + order
+                row = self._db.execute(
+                    """
+                    SELECT ticket_id FROM tickets
+                    WHERE customer_id = ? AND order_id = ?
+                      AND status NOT IN ('resolved', 'closed')
+                    """,
+                    (customer_id, canonical_order_id),
+                ).fetchone()
+                if row is not None:
+                    existing_ticket_id = str(row["ticket_id"])
+            else:
+                # Ordinary ticket without order: same customer + reason
+                row = self._db.execute(
+                    """
+                    SELECT ticket_id FROM tickets
+                    WHERE customer_id = ? AND order_id IS NULL AND reason = ?
+                      AND status NOT IN ('resolved', 'closed')
+                    """,
+                    (customer_id, reason),
+                ).fetchone()
+                if row is not None:
+                    existing_ticket_id = str(row["ticket_id"])
+
+            if existing_ticket_id is not None:
+                # Add a masked internal note to the existing ticket (T7).
+                existing = self.get(existing_ticket_id)
+                note_parts: list[str] = []
+                if summary and summary.strip():
+                    note_parts.append(f"Duplicate request: {mask_pii(summary.strip())}")
+                if chat_summary and chat_summary.strip():
+                    note_parts.append(mask_pii(chat_summary.strip()))
+                if note_parts:
+                    note_text = " | ".join(note_parts)
+                    existing_note = existing.get("internal_note") or "" if existing else ""
+                    combined = (existing_note + " " + note_text).strip() if existing_note else note_text
+                    combined = _truncate_text(combined, 500)
+                    note_now = _now()
+                    self._db.execute(
+                        "UPDATE tickets SET internal_note = ?, updated_time = ? WHERE ticket_id = ?",
+                        (combined, note_now, existing_ticket_id),
+                    )
+                    self._db.commit()
+                return {
+                    "ok": True,
+                    "ticket_id": existing_ticket_id,
+                    "status": existing["status"] if existing else "open",
+                    "existing": True,
+                }
+
+            # --- Create new ticket ---
             ticket_id = f"T-{self._next_ticket:04d}"
             self._next_ticket += 1
             self._db.execute(
@@ -371,7 +440,7 @@ class TicketDesk:
                         int(refund.get("amount", 0)),
                         str(refund.get("refund_reason", "")),
                         0,
-                        "",
+                        None,
                     ),
                 )
             self._db.execute(
