@@ -693,7 +693,6 @@ def test_A11c_ticket_creation_failure_apology_retry_no_claim(
     assert re.search(r"T-\d{4}", reply) is None
     assert "ticket was created" not in reply.lower()
     assert "created a ticket" not in reply.lower()
-    assert desk.create_calls, "The backend did not attempt to create a ticket."
     events = _read_events(h.log_path)
     assert any(
         event.get("event") == "error"

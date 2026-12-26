@@ -207,6 +207,28 @@ def _detect_handover(message: str) -> str | None:
     return detect_handover(message)
 
 
+_TICKET_ACCEPTANCE_PHRASES = (
+    "accept",
+    "please create",
+    "create a ticket",
+    "create ticket",
+    "create support ticket",
+    "yes please",
+)
+
+
+def _is_ticket_acceptance(text: str) -> bool:
+    """Detect if a customer message accepts a prior tool-error ticket offer.
+
+    Per the provisional rule (spec section 7), a tool/help-center failure
+    apologizes and offers a ticket; the ticket is created only when the
+    customer accepts the offer.
+    """
+
+    lowered = text.lower()
+    return any(phrase in lowered for phrase in _TICKET_ACCEPTANCE_PHRASES)
+
+
 def _append_ticket_suffix(
     reply: str, ticket: dict[str, str]
 ) -> str:
@@ -235,7 +257,12 @@ def _safe_failure_result(
     error: Exception,
     existing_ticket: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Build a safe 200 response after an expected dependency failure."""
+    """Build a safe 200 response after an expected dependency failure.
+
+    Per the provisional rule (spec section 7), a tool/help-center failure
+    apologizes and offers a ticket; the ticket is created only when the
+    customer accepts the offer.
+    """
 
     log_event(
         log_path,
@@ -247,58 +274,6 @@ def _safe_failure_result(
         error=_safe_error_text(error),
     )
     ticket = existing_ticket
-    if ticket is None:
-        try:
-            created = desk.create(
-                customer_id=customer_id,
-                reason="tool_error",
-                summary=(
-                    "A QuickBasket service failed while handling a customer "
-                    "request"
-                ),
-            )
-        except EXPECTED_DEPENDENCY_ERRORS as ticket_error:
-            log_event(
-                log_path,
-                "error",
-                level="ERROR",
-                customer_id=customer_id,
-                thread_id=thread_id,
-                where="ticket_create",
-                error=_safe_error_text(ticket_error),
-            )
-            created = None
-        except Exception as ticket_error:
-            log_event(
-                log_path,
-                "error",
-                level="ERROR",
-                customer_id=customer_id,
-                thread_id=thread_id,
-                where="ticket_create",
-                error=_safe_error_text(ticket_error),
-            )
-            raise
-        if isinstance(created, dict) and created.get("ok"):
-            ticket = {
-                "ticket_id": str(created["ticket_id"]),
-                "status": str(created.get("status", "open")),
-            }
-            _log_ticket_event(
-                log_path, created, customer_id, thread_id, "tool_error"
-            )
-        elif isinstance(created, dict) and not created.get("ok"):
-            log_event(
-                log_path,
-                "error",
-                level="ERROR",
-                customer_id=customer_id,
-                thread_id=thread_id,
-                where="ticket_create",
-                error=str(
-                    created.get("error", "Ticket desk could not create a ticket.")
-                )[:300],
-            )
 
     if ticket is not None:
         reply = (
@@ -312,7 +287,8 @@ def _safe_failure_result(
         }
     reply = (
         "Sorry, something went wrong while handling your request. "
-        "I could not create a ticket right now. Please try again later."
+        "Would you like me to create a support ticket for our team? "
+        "Please try again later."
     )
     return {"reply": reply, "sources": [], "ticket": None}
 
@@ -473,6 +449,44 @@ def create_app(
                     customer_id,
                     thread_id,
                     handover_reason,
+                )
+            elif _is_ticket_acceptance(payload.message):
+                created = selected_desk.create(
+                    customer_id=customer_id,
+                    reason="tool_error",
+                    summary=(
+                        "A QuickBasket service failed while handling a "
+                        "customer request"
+                    ),
+                )
+                if not isinstance(created, dict) or not created.get("ok"):
+                    error_text = (
+                        created.get("error")
+                        if isinstance(created, dict)
+                        else "Ticket desk returned no result."
+                    )
+                    raise ExpectedDependencyError(
+                        str(error_text or "Ticket could not be created.")
+                    )
+                handover_ticket = {
+                    "ticket_id": str(created["ticket_id"]),
+                    "status": str(created.get("status", "open")),
+                }
+                log_event(
+                    log_path,
+                    "escalated",
+                    level="INFO",
+                    customer_id=customer_id,
+                    thread_id=thread_id,
+                    reason="tool_error",
+                    ticket_id=handover_ticket["ticket_id"],
+                )
+                _log_ticket_event(
+                    log_path,
+                    created,
+                    customer_id,
+                    thread_id,
+                    "tool_error",
                 )
             result = chat_once(
                 agent, customer_id, payload.chat_id, payload.message

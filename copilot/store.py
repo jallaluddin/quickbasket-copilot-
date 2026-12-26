@@ -3,6 +3,8 @@
 import copy
 import json
 import re
+import sqlite3
+import threading
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -37,6 +39,48 @@ _TICKET_CATEGORIES = frozenset(
 )
 _TICKET_PRIORITIES = frozenset({"low", "normal", "high", "urgent"})
 _TICKET_SUMMARY_MAX = 200
+
+_TICKET_TABLE = """
+CREATE TABLE IF NOT EXISTS tickets (
+    ticket_id TEXT PRIMARY KEY,
+    customer_id TEXT NOT NULL,
+    order_id TEXT,
+    category TEXT NOT NULL,
+    priority TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    chat_summary TEXT DEFAULT '',
+    created_time TEXT NOT NULL,
+    updated_time TEXT NOT NULL,
+    staff_reply TEXT DEFAULT '',
+    internal_note TEXT DEFAULT '',
+    triage_language TEXT DEFAULT 'english',
+    needs_human INTEGER DEFAULT 0,
+    refund_sku TEXT,
+    refund_amount INTEGER,
+    refund_reason TEXT,
+    refund_id TEXT
+)
+"""
+_REFUND_TABLE = """
+CREATE TABLE IF NOT EXISTS refunds (
+    refund_id TEXT PRIMARY KEY,
+    ticket_id TEXT,
+    customer_id TEXT NOT NULL,
+    order_id TEXT NOT NULL,
+    sku TEXT NOT NULL,
+    amount INTEGER NOT NULL,
+    refund_reason TEXT NOT NULL,
+    line_refunded INTEGER DEFAULT 0
+)
+"""
+_COUNTER_TABLE = """
+CREATE TABLE IF NOT EXISTS counters (
+    name TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+)
+"""
 
 
 def _normalize_sku(sku: str) -> str:
@@ -91,7 +135,9 @@ def normalize_order_id(text: str) -> str | None:
 class Store:
     """A store session with its own orders, products, tickets and refunds."""
 
-    def __init__(self, data_dir: str = "data", today: str | None = None) -> None:
+    def __init__(
+        self, data_dir: str = "data", today: str | None = None, db_path: str | None = None
+    ) -> None:
         base = Path(data_dir)
         self._orders: dict[str, dict[str, Any]] = self._load_orders(base / "orders.json")
         self._products: list[dict[str, Any]] = self._load_products(
@@ -109,6 +155,43 @@ class Store:
         self._refunded_lines: set[tuple[str, str]] = set()
         self._next_ticket = 1
         self._next_refund = 1
+        self.db_path = db_path
+        self._db: sqlite3.Connection | None = None
+        self._db_lock = threading.Lock()
+        if db_path:
+            self._open_db(db_path)
+
+    def _open_db(self, db_path: str) -> None:
+        """Open (or create) the SQLite persistence file and load existing records."""
+
+        self._db = sqlite3.connect(db_path, check_same_thread=False, timeout=30.0)
+        self._db.row_factory = sqlite3.Row
+        self._db.executescript(_TICKET_TABLE)
+        self._db.executescript(_REFUND_TABLE)
+        self._db.executescript(_COUNTER_TABLE)
+        self._db.execute(
+            "INSERT OR IGNORE INTO counters (name, value) VALUES ('ticket', 1)"
+        )
+        self._db.execute(
+            "INSERT OR IGNORE INTO counters (name, value) VALUES ('refund', 1)"
+        )
+        self._db.commit()
+        self._load_from_db()
+
+    def _load_from_db(self) -> None:
+        """Load existing tickets, refunds and counters from the SQLite file."""
+
+        assert self._db is not None
+        self._tickets = [dict(row) for row in self._db.execute("SELECT * FROM tickets")]
+        self._refunds = [dict(row) for row in self._db.execute("SELECT * FROM refunds")]
+        for row in self._db.execute("SELECT name, value FROM counters"):
+            if row["name"] == "ticket":
+                self._next_ticket = int(row["value"])
+            elif row["name"] == "refund":
+                self._next_refund = int(row["value"])
+        for refund in self._refunds:
+            key = (str(refund.get("order_id", "")), str(refund.get("sku", "")))
+            self._refunded_lines.add(key)
 
     @staticmethod
     def _load_orders(path: Path) -> dict[str, dict[str, Any]]:
@@ -314,18 +397,43 @@ class Store:
         if not result["eligible"]:
             return {"ok": False, "error": result["message"]}
 
-        refund_id = f"RF-{self._next_refund:04d}"
-        self._next_refund += 1
-        self._refunds.append(
-            {
+        with self._db_lock:
+            refund_id = f"RF-{self._next_refund:04d}"
+            self._next_refund += 1
+            refund_record = {
                 "refund_id": refund_id,
+                "ticket_id": "",
+                "customer_id": "",
                 "order_id": result["order_id"],
                 "sku": result["sku"],
-                "reason": result["reason"],
                 "amount": result["amount"],
+                "reason": result["reason"],
+                "line_refunded": 1,
             }
-        )
-        self._refunded_lines.add((result["order_id"], result["sku"]))
+            if self._db is not None:
+                self._db.execute(
+                    "INSERT INTO refunds "
+                    "(refund_id, ticket_id, customer_id, order_id, sku, amount, "
+                    "refund_reason, line_refunded) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        refund_record["refund_id"],
+                        refund_record["ticket_id"],
+                        refund_record["customer_id"],
+                        refund_record["order_id"],
+                        refund_record["sku"],
+                        refund_record["amount"],
+                        refund_record["reason"],
+                        refund_record["line_refunded"],
+                    ),
+                )
+                self._db.execute(
+                    "UPDATE counters SET value = ? WHERE name = 'refund'",
+                    (self._next_refund,),
+                )
+                self._db.commit()
+            self._refunds.append(refund_record)
+            self._refunded_lines.add((result["order_id"], result["sku"]))
         return {"ok": True, "refund_id": refund_id, "amount": result["amount"]}
 
     def create_ticket(
@@ -379,15 +487,55 @@ class Store:
 
         ticket_id = f"T-{self._next_ticket:04d}"
         self._next_ticket += 1
-        self._tickets.append(
-            {
-                "ticket_id": ticket_id,
-                "summary": trimmed_summary,
-                "category": normalized_category,
-                "priority": normalized_priority,
-                "order_id": canonical_order_id,
-            }
-        )
+        ticket_record = {
+            "ticket_id": ticket_id,
+            "customer_id": "",
+            "order_id": canonical_order_id,
+            "category": normalized_category,
+            "priority": normalized_priority,
+            "status": "open",
+            "reason": "",
+            "summary": trimmed_summary,
+            "chat_summary": "",
+            "created_time": "",
+            "updated_time": "",
+            "staff_reply": "",
+            "internal_note": "",
+            "triage_language": "english",
+            "needs_human": 0,
+        }
+        with self._db_lock:
+            if self._db is not None:
+                self._db.execute(
+                    "INSERT INTO tickets "
+                    "(ticket_id, customer_id, order_id, category, priority, status, "
+                    "reason, summary, chat_summary, created_time, updated_time, "
+                    "staff_reply, internal_note, triage_language, needs_human) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        ticket_record["ticket_id"],
+                        ticket_record["customer_id"],
+                        ticket_record["order_id"],
+                        ticket_record["category"],
+                        ticket_record["priority"],
+                        ticket_record["status"],
+                        ticket_record["reason"],
+                        ticket_record["summary"],
+                        ticket_record["chat_summary"],
+                        ticket_record["created_time"],
+                        ticket_record["updated_time"],
+                        ticket_record["staff_reply"],
+                        ticket_record["internal_note"],
+                        ticket_record["triage_language"],
+                        ticket_record["needs_human"],
+                    ),
+                )
+                self._db.execute(
+                    "UPDATE counters SET value = ? WHERE name = 'ticket'",
+                    (self._next_ticket,),
+                )
+                self._db.commit()
+            self._tickets.append(ticket_record)
         return {"ok": True, "ticket_id": ticket_id}
 
     def list_tickets(self) -> list[dict[str, Any]]:
