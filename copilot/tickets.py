@@ -326,6 +326,9 @@ class TicketDesk:
         if reason == "refund_review":
             final_summary = _REFUND_SUMMARY
 
+        # Needs human: asked_for_human, safety and legal always require it.
+        needs_human = reason in ("asked_for_human", "safety", "legal")
+
         now = _now()
         with self._lock:
             ticket_id = f"T-{self._next_ticket:04d}"
@@ -351,7 +354,7 @@ class TicketDesk:
                     "",
                     "",
                     "english",
-                    0,
+                    1 if needs_human else 0,
                 ),
             )
             if refund is not None and reason == "refund_review":
@@ -393,7 +396,9 @@ class TicketDesk:
         ).fetchone()
         if row is None:
             return None
-        return dict(row)
+        ticket = dict(row)
+        ticket["needs_human"] = bool(ticket.get("needs_human"))
+        return ticket
 
     def for_customer(self, customer_id: str) -> list[dict[str, Any]]:
         """Return the five customer-visible fields for one customer's tickets."""
