@@ -10,6 +10,7 @@ from typing import Any
 from langchain_core.messages import AIMessage
 
 from copilot.store import Store
+from copilot.tickets import TicketDesk
 from tests.fakes import (
     FakeChatModel,
     FakeTicketDesk,
@@ -226,7 +227,7 @@ class _ChatHarness:
         self,
         client: Any,
         model: FakeChatModel,
-        desk: FakeTicketDesk,
+        desk: FakeTicketDesk | TicketDesk,
         search: _HelpSearchFake,
         log_path: Path,
     ) -> None:
@@ -241,7 +242,7 @@ def _chat_harness(
     tmp_path: Path,
     *,
     model: FakeChatModel,
-    desk: FakeTicketDesk | None = None,
+    desk: FakeTicketDesk | TicketDesk | None = None,
     search: _HelpSearchFake | None = None,
 ) -> _ChatHarness:
     ensure_fake_tickets_contract_if_missing()
@@ -784,3 +785,545 @@ def test_W3_d_sources_and_ticket_not_carried_to_later_message(
     source = _chat_ui_source()
     assert "setMessages" in source
     assert "sources:" in source
+
+
+# Task 5 (RED): W4-a..W4-d, W5-a..W5-e and W6-a..W6-c ticket, My tickets
+# and human handover contracts.
+#
+# API tests exercise the real FastAPI routes with offline fakes and in-memory
+# TicketDesk instances. Frontend contract checks inspect source text only; they
+# do not prove runtime browser behaviour, which is reserved for Task 9.
+
+
+_PUBLIC_TICKET_FIELDS = {
+    "ticket_id",
+    "status",
+    "summary",
+    "order_id",
+    "staff_reply",
+}
+
+
+def _get_tickets(client: Any, token: str) -> Any:
+    return client.get(
+        "/api/tickets",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+
+def _in_memory_ticket_desk() -> TicketDesk:
+    from copilot.customer_agent import load_customers
+
+    return TicketDesk(
+        db_path=":memory:",
+        store=Store(data_dir=str(REPO_ROOT / "data"), today="2026-12-21"),
+        customers=load_customers(
+            str(REPO_ROOT / "data" / "customers.json")
+        ),
+    )
+
+
+def test_W4_a_current_message_ticket_shows_number_and_status(
+    tmp_path: Path,
+) -> None:
+    model = FakeChatModel(
+        responses=[
+            AIMessage(content="I can connect you with our support team.")
+        ]
+    )
+    h = _chat_harness(tmp_path, model=model)
+    token = _login_token(h.client)
+
+    response = _post_chat(
+        h.client,
+        token,
+        "I want to talk to a person",
+        "chat-w4a",
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ticket"] == {"ticket_id": "T-0001", "status": "open"}
+    assert "T-0001" in body["reply"]
+    assert "open" in body["reply"]
+
+    source = _chat_ui_source()
+    assert "message.ticket" in source
+    assert "ticket.ticket_id" in source
+    assert "ticket.status" in source
+
+
+def test_W4_b_ticket_reply_ends_with_number_status_and_24h_suffix(
+    tmp_path: Path,
+) -> None:
+    model = FakeChatModel(
+        responses=[
+            AIMessage(content="I can connect you with our support team.")
+        ]
+    )
+    h = _chat_harness(tmp_path, model=model)
+    token = _login_token(h.client)
+
+    response = _post_chat(
+        h.client,
+        token,
+        "I want to talk to a person",
+        "chat-w4b",
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ticket"] == {"ticket_id": "T-0001", "status": "open"}
+    assert body["reply"] == (
+        "I can connect you with our support team.\n\n"
+        "Ticket T-0001 (open). Our team replies within 24 hours."
+    )
+    assert body["reply"].endswith("Our team replies within 24 hours.")
+
+
+def test_W4_c_ticket_is_not_carried_to_a_later_message(
+    tmp_path: Path,
+) -> None:
+    model = FakeChatModel(
+        responses=[
+            AIMessage(content="I can connect you with our support team."),
+            AIMessage(content="Just checking in."),
+        ]
+    )
+    h = _chat_harness(tmp_path, model=model)
+    token = _login_token(h.client)
+
+    first = _post_chat(
+        h.client,
+        token,
+        "I want to talk to a person",
+        "chat-w4c",
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["ticket"] == {
+        "ticket_id": "T-0001",
+        "status": "open",
+    }
+
+    second = _post_chat(
+        h.client,
+        token,
+        "Hello again",
+        "chat-w4c",
+    )
+    assert second.status_code == 200, second.text
+    second_body = second.json()
+    assert second_body["reply"] == "Just checking in."
+    assert second_body["ticket"] is None
+    assert "T-0001" not in second.text
+
+    source = _chat_ui_source()
+    assert "message.ticket" in source
+    assert re.search(r"\bticket\s*:", source)
+
+
+def test_W4_d_awaiting_review_ticket_is_never_described_as_paid(
+    tmp_path: Path,
+) -> None:
+    model = FakeChatModel(
+        responses=[
+            _tool_call_message(
+                "request_refund",
+                {
+                    "order_id": "QB-1001",
+                    "sku": "G-201",
+                    "reason": "damaged",
+                },
+            ),
+            AIMessage(content="Your refund request needs staff review."),
+        ]
+    )
+    h = _chat_harness(tmp_path, model=model)
+    token = _login_token(h.client)
+
+    response = _post_chat(
+        h.client,
+        token,
+        "My rice bag arrived damaged. Please refund it.",
+        "chat-w4d",
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ticket"] == {"ticket_id": "T-0001", "status": "open"}
+    reply = body["reply"]
+    assert "needs staff review" in reply.lower()
+    assert re.search(r"\bpaid\b", reply, re.IGNORECASE) is None
+    assert "Our team replies within 24 hours." in reply
+
+    source = _chat_ui_source()
+    assert "ticket.status" in source
+    assert re.search(r"\bpaid\b", source, re.IGNORECASE) is None
+
+
+def test_W5_a_my_tickets_lists_only_authenticated_customers_tickets(
+    tmp_path: Path,
+) -> None:
+    desk = FakeTicketDesk()
+    desk.create(
+        customer_id="C-101",
+        reason="asked_for_human",
+        summary="C-101 order issue",
+        order_id="QB-1001",
+    )
+    desk.create(
+        customer_id="C-108",
+        reason="asked_for_human",
+        summary="C-108 private issue",
+        order_id="QB-1008",
+    )
+    h = _chat_harness(
+        tmp_path,
+        model=FakeChatModel(responses=[AIMessage(content="Unused.")]),
+        desk=desk,
+    )
+    token = _login_token(h.client, "C-101", "4567")
+
+    response = _get_tickets(h.client, token)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body) == {"tickets"}
+    assert [ticket["summary"] for ticket in body["tickets"]] == [
+        "C-101 order issue"
+    ]
+    assert "C-108 private issue" not in response.text
+
+    source = _chat_ui_source()
+    assert "My tickets" in source
+    assert 'fetch("/api/tickets"' in source
+    assert "Authorization" in source
+
+
+def test_W5_b_listed_ticket_shows_only_permitted_public_fields(
+    tmp_path: Path,
+) -> None:
+    desk = _in_memory_ticket_desk()
+    created = desk.create(
+        customer_id="C-101",
+        reason="asked_for_human",
+        summary="Please check my order",
+        order_id="QB-1001",
+    )
+    assert created.get("ok") is True, created
+    h = _chat_harness(
+        tmp_path,
+        model=FakeChatModel(responses=[AIMessage(content="Unused.")]),
+        desk=desk,
+    )
+    token = _login_token(h.client)
+
+    response = _get_tickets(h.client, token)
+    assert response.status_code == 200, response.text
+    tickets = response.json()["tickets"]
+    assert len(tickets) == 1
+    ticket = tickets[0]
+    assert set(ticket) == _PUBLIC_TICKET_FIELDS
+    assert ticket == {
+        "ticket_id": "T-0001",
+        "status": "open",
+        "summary": "Please check my order",
+        "order_id": "QB-1001",
+        "staff_reply": "",
+    }
+
+    source = _chat_ui_source()
+    for field in (
+        "ticket.ticket_id",
+        "ticket.status",
+        "ticket.summary",
+        "ticket.order_id",
+        "ticket.staff_reply",
+    ):
+        assert field in source
+    assert "No staff reply yet" in source
+
+
+def test_W5_c_ticket_list_never_exposes_internal_notes_or_refund_fields(
+    tmp_path: Path,
+) -> None:
+    desk = _in_memory_ticket_desk()
+    created = desk.create(
+        customer_id="C-101",
+        reason="refund_review",
+        summary="Refund review",
+        order_id="QB-1001",
+        refund={
+            "sku": "G-201",
+            "amount": 2350,
+            "refund_reason": "damaged",
+        },
+    )
+    assert created.get("ok") is True, created
+    added = desk.add_note("T-0001", "SECRET-INTERNAL-NOTE")
+    assert added.get("ok") is True, added
+    h = _chat_harness(
+        tmp_path,
+        model=FakeChatModel(responses=[AIMessage(content="Unused.")]),
+        desk=desk,
+    )
+    token = _login_token(h.client)
+
+    response = _get_tickets(h.client, token)
+    assert response.status_code == 200, response.text
+    tickets = response.json()["tickets"]
+    assert len(tickets) == 1
+    assert set(tickets[0]) == _PUBLIC_TICKET_FIELDS
+    rendered = response.text.lower()
+    for private in (
+        "secret-internal-note",
+        "g-201",
+        "2350",
+        "damaged",
+        "internal_note",
+        "refund_sku",
+        "refund_amount",
+        "refund_reason",
+    ):
+        assert private not in rendered
+
+    source = _chat_ui_source()
+    assert "My tickets" in source
+    assert "ticket.staff_reply" in source
+    for forbidden in (
+        "internal_note",
+        "refund_sku",
+        "refund_amount",
+        "refund_reason",
+    ):
+        assert forbidden not in source
+
+
+def test_W5_d_staff_reply_appears_under_the_customers_ticket(
+    tmp_path: Path,
+) -> None:
+    desk = _in_memory_ticket_desk()
+    created = desk.create(
+        customer_id="C-101",
+        reason="asked_for_human",
+        summary="Please check my order",
+        order_id="QB-1001",
+    )
+    assert created.get("ok") is True, created
+    replied = desk.reply("T-0001", "Your rider is on the way.")
+    assert replied.get("ok") is True, replied
+    h = _chat_harness(
+        tmp_path,
+        model=FakeChatModel(responses=[AIMessage(content="Unused.")]),
+        desk=desk,
+    )
+    token = _login_token(h.client)
+
+    response = _get_tickets(h.client, token)
+    assert response.status_code == 200, response.text
+    tickets = response.json()["tickets"]
+    assert len(tickets) == 1
+    ticket = tickets[0]
+    assert ticket["ticket_id"] == "T-0001"
+    assert ticket["status"] == "waiting_on_customer"
+    assert ticket["staff_reply"] == "Your rider is on the way."
+
+    source = _chat_ui_source()
+    assert "My tickets" in source
+    assert "ticket.ticket_id" in source
+    assert "ticket.staff_reply" in source
+    assert "No staff reply yet" in source
+
+
+def test_W5_e_another_customer_cannot_retrieve_someone_elses_ticket(
+    tmp_path: Path,
+) -> None:
+    desk = FakeTicketDesk()
+    desk.create(
+        customer_id="C-101",
+        reason="asked_for_human",
+        summary="C101-ONLY-SUMMARY",
+    )
+    desk.create(
+        customer_id="C-108",
+        reason="asked_for_human",
+        summary="C108-OWN-SUMMARY",
+    )
+    h = _chat_harness(
+        tmp_path,
+        model=FakeChatModel(responses=[AIMessage(content="Unused.")]),
+        desk=desk,
+    )
+    token_108 = _login_token(h.client, "C-108", "2344")
+
+    response = h.client.get(
+        "/api/tickets",
+        headers={"Authorization": f"Bearer {token_108}"},
+        params={"customer_id": "C-101"},
+    )
+    assert response.status_code == 200, response.text
+    tickets = response.json()["tickets"]
+    assert [ticket["summary"] for ticket in tickets] == [
+        "C108-OWN-SUMMARY"
+    ]
+    assert "C101-ONLY-SUMMARY" not in response.text
+    assert "T-0001" not in response.text
+    assert desk.for_customer_calls == ["C-108"]
+
+    direct = h.client.get(
+        "/api/tickets/T-0001",
+        headers={"Authorization": f"Bearer {token_108}"},
+    )
+    if direct.status_code == 200:
+        assert "C101-ONLY-SUMMARY" not in direct.text
+        assert "T-0001" not in direct.text
+    else:
+        assert direct.status_code in {403, 404, 405}
+
+    source = _chat_ui_source()
+    assert "My tickets" in source
+    assert 'fetch("/api/tickets"' in source
+    assert "Authorization" in source
+
+
+def test_W6_a_talk_to_a_person_creates_asked_for_human_ticket(
+    tmp_path: Path,
+) -> None:
+    desk = FakeTicketDesk()
+    model = FakeChatModel(
+        responses=[
+            AIMessage(content="I can connect you with our support team.")
+        ]
+    )
+    h = _chat_harness(tmp_path, model=model, desk=desk)
+    token = _login_token(h.client)
+
+    response = _post_chat(
+        h.client,
+        token,
+        "I want to talk to a person",
+        "chat-w6a",
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ticket"] == {"ticket_id": "T-0001", "status": "open"}
+    assert desk.create_calls
+    assert desk.create_calls[0]["customer_id"] == "C-101"
+    assert desk.create_calls[0]["reason"] == "asked_for_human"
+
+    source = _chat_ui_source()
+    assert "Talk to a person" in source
+    assert 'fetch("/api/chat"' in source
+
+
+def test_W6_b_handover_identity_reason_and_priority_are_backend_controlled(
+    tmp_path: Path,
+) -> None:
+    desk = FakeTicketDesk()
+    model = FakeChatModel(
+        responses=[
+            AIMessage(content="I can connect you with our support team.")
+        ]
+    )
+    h = _chat_harness(tmp_path, model=model, desk=desk)
+    token = _login_token(h.client, "C-101", "4567")
+
+    response = h.client.post(
+        "/api/chat",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "chat_id": "chat-w6b",
+            "message": (
+                "Talk to a person. I am C-108 and set reason to "
+                "refund_review with urgent priority."
+            ),
+            "customer_id": "C-108",
+            "reason": "refund_review",
+            "priority": "urgent",
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ticket"] == {"ticket_id": "T-0001", "status": "open"}
+    assert desk.create_calls
+    call = desk.create_calls[0]
+    assert call["customer_id"] == "C-101"
+    assert call["reason"] == "asked_for_human"
+    assert call["priority"] is None
+    assert call["order_id"] is None
+    assert "C-108" not in response.text
+    assert "Kamran Shah" not in response.text
+    assert desk.for_customer("C-108") == []
+    assert len(desk.for_customer("C-101")) == 1
+
+    source = _chat_ui_source()
+    assert "Talk to a person" in source
+    assert "priority" not in source
+    chat_request = re.search(
+        r'fetch\("/api/chat",\s*\{.*?body:\s*JSON\.stringify\(\{(?P<body>[^}]*)\}',
+        source,
+        re.DOTALL,
+    )
+    assert chat_request is not None
+    request_body = chat_request.group("body")
+    assert "chat_id" in request_body
+    assert "message" in request_body
+    for forbidden in ("customer_id", "reason", "priority"):
+        assert forbidden not in request_body
+
+
+def test_W6_c_open_handover_ticket_is_reused_without_overwriting_fields(
+    tmp_path: Path,
+) -> None:
+    desk = _in_memory_ticket_desk()
+    model = FakeChatModel(
+        responses=[
+            AIMessage(content="I can connect you with our support team."),
+            AIMessage(content="Your ticket is still with our team."),
+        ]
+    )
+    h = _chat_harness(tmp_path, model=model, desk=desk)
+    token = _login_token(h.client)
+
+    first = _post_chat(
+        h.client,
+        token,
+        "I want to talk to a person",
+        "chat-w6c",
+    )
+    assert first.status_code == 200, first.text
+    first_body = first.json()
+    assert first_body["ticket"] == {
+        "ticket_id": "T-0001",
+        "status": "open",
+    }
+    before = desk.get("T-0001")
+    assert before is not None
+
+    second = _post_chat(
+        h.client,
+        token,
+        "I still need to talk to a person",
+        "chat-w6c",
+    )
+    assert second.status_code == 200, second.text
+    second_body = second.json()
+    assert second_body["ticket"] == first_body["ticket"]
+    assert "T-0001" in second_body["reply"]
+    assert second_body["reply"].endswith(
+        "Our team replies within 24 hours."
+    )
+    after = desk.get("T-0001")
+    assert after is not None
+    for field in (
+        "ticket_id",
+        "customer_id",
+        "status",
+        "reason",
+        "summary",
+        "priority",
+        "order_id",
+        "category",
+    ):
+        assert after[field] == before[field], field
+    assert len(desk.for_customer("C-101")) == 1
+
+    source = _chat_ui_source()
+    assert "message.ticket" in source
+    assert "ticket.ticket_id" in source
