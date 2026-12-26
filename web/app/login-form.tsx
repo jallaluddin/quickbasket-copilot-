@@ -169,7 +169,7 @@ function createChatId(): string {
 
 function TicketPanel({ ticket }: { ticket: Ticket }) {
   return (
-    <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2">
+    <div className="mt-3 min-w-0 break-words rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2">
       <p className="text-xs font-semibold uppercase tracking-wide text-emerald-700">
         Support ticket
       </p>
@@ -196,7 +196,7 @@ function TicketsPanel({
   return (
     <section
       aria-labelledby="tickets-title"
-      className="mt-6 rounded-2xl border border-slate-200 bg-slate-50 p-4"
+      className="mt-6 w-full min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4"
     >
       <h2
         id="tickets-title"
@@ -280,7 +280,7 @@ function ChatScreen({
   session: Session;
   onLogout: () => Promise<void>;
 }) {
-  const [chatId] = useState<string>(() => createChatId());
+  const [chatId, setChatId] = useState<string>(() => createChatId());
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState("");
   const [chatError, setChatError] = useState<string | null>(null);
@@ -291,6 +291,23 @@ function ChatScreen({
   const [isLoadingTickets, setIsLoadingTickets] = useState(false);
   const [ticketsError, setTicketsError] = useState<string | null>(null);
   const nextMessageId = useRef(1);
+  const messageInputRef = useRef<HTMLInputElement>(null);
+
+  function handleNewChat() {
+    setChatId(createChatId());
+    setMessages([]);
+    setDraft("");
+    setChatError(null);
+    setIsSending(false);
+    setShowTickets(false);
+    setTickets([]);
+    setTicketsLoaded(false);
+    setIsLoadingTickets(false);
+    setTicketsError(null);
+    window.setTimeout(() => {
+      messageInputRef.current?.focus();
+    }, 0);
+  }
 
   async function sendMessage(rawMessage: string) {
     if (isSending) {
@@ -431,7 +448,7 @@ function ChatScreen({
   return (
     <section
       aria-labelledby="chat-title"
-      className="flex w-full max-w-2xl flex-col rounded-3xl border border-emerald-100 bg-white p-5 shadow-xl shadow-emerald-900/10 sm:p-8"
+      className="flex w-full max-w-2xl min-w-0 flex-col rounded-3xl border border-emerald-100 bg-white p-5 shadow-xl shadow-emerald-900/10 sm:p-8"
     >
       <header className="flex flex-wrap items-start justify-between gap-3">
         <div>
@@ -484,6 +501,13 @@ function ChatScreen({
         >
           {showTickets ? "Back to chat" : "My tickets"}
         </button>
+        <button
+          type="button"
+          onClick={handleNewChat}
+          className="flex min-h-12 items-center justify-center rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-800 transition hover:border-slate-400 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:ring-offset-2"
+        >
+          New chat
+        </button>
       </div>
 
       {showTickets ? (
@@ -499,7 +523,7 @@ function ChatScreen({
         role="log"
         aria-live="polite"
         aria-label="Conversation"
-        className="mt-6 flex max-h-[60vh] min-h-64 flex-col gap-3 overflow-y-auto rounded-2xl border border-slate-200 bg-slate-50 p-3 sm:p-4"
+        className="mt-6 flex max-h-[60vh] min-h-64 w-full min-w-0 flex-col gap-3 overflow-x-hidden overflow-y-auto rounded-2xl border border-slate-200 bg-slate-50 p-3 sm:p-4"
       >
         {messages.length === 0 ? (
           <p className="text-sm leading-6 text-slate-600">
@@ -511,8 +535,8 @@ function ChatScreen({
               key={message.id}
               className={
                 message.role === "user"
-                  ? "ml-auto max-w-[85%] rounded-2xl bg-emerald-700 px-4 py-3 text-sm leading-6 text-white"
-                  : "mr-auto max-w-[85%] rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm leading-6 text-slate-800"
+                  ? "ml-auto min-w-0 max-w-[85%] rounded-2xl bg-emerald-700 px-4 py-3 text-sm leading-6 text-white"
+                  : "mr-auto min-w-0 max-w-[85%] rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm leading-6 text-slate-800"
               }
             >
               <p className="break-words whitespace-pre-wrap">
@@ -570,6 +594,7 @@ function ChatScreen({
             Message
           </label>
           <input
+            ref={messageInputRef}
             id="message-input"
             name="message"
             type="text"

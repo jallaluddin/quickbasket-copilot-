@@ -42,7 +42,7 @@
 
   **Done when:** All five tests exist and map to W7-a–W7-c and W8-d–W8-e. `uv run pytest tests/test_web_chat.py -q -k "W7 or W8"` produces expected RED failures because required New chat and responsive frontend contracts are missing, without collection/import/setup errors. No existing test is changed.
 
-- [ ] **8 (GREEN, 30 min; rules W7.1–W7.3, W8.4–W8.5; AC W7-a–W7-c, W8-d–W8-e):** Implement New chat and responsive mobile layout in the Next.js app. Add a New chat button and handler that clears messages, input, errors, typing state, sources, and ticket displays; generates a fresh unique chat ID; keeps the authenticated session active; and focuses the message input. Complete responsive Tailwind layout for phone screens, including flexible sizing, wrapping, scrollable conversation, responsive tickets, minimum 44 px touch targets, readable font sizes, and 375 px support. Preserve all security requirements.
+- [x] **8 (GREEN, 30 min; rules W7.1–W7.3, W8.4–W8.5; AC W7-a–W7-c, W8-d–W8-e):** Implement New chat and responsive mobile layout in the Next.js app. Add a New chat button and handler that clears messages, input, errors, typing state, sources, and ticket displays; generates a fresh unique chat ID; keeps the authenticated session active; and focuses the message input. Complete responsive Tailwind layout for phone screens, including flexible sizing, wrapping, scrollable conversation, responsive tickets, minimum 44 px touch targets, readable font sizes, and 375 px support. Preserve all security requirements.
 
   **Files:** `web/app/*.tsx`, `web/app/globals.css`
 
