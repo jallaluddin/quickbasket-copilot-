@@ -18,7 +18,7 @@
 
   **Done when:** All 15 tests exist and map to W2-a–W2-k and W3-a–W3-d. `uv run pytest tests/test_web_chat.py -q -k "W2 or W3"` produces expected RED failures because required chat/source frontend contracts are missing, without collection/import/setup errors. No existing test is changed.
 
-- [ ] **4 (GREEN, 30 min; rules W2.1–W2.10, W3.1–W3.4; AC W2-a–W2-k, W3-a–W3-d):** Implement the chat interface, message handling, typing state, errors, and sources in React client components under `web/app/`. Add the conversation area, message input, Send button, typing indicator, and error area. Implement message validation, busy-state protection, disabled Send while working, typing visibility, backend chat requests containing only `{chat_id, message}`, and friendly error handling. Render assistant replies and sources as React text. Display sources only below the answer that returned them. Do not carry sources or ticket details between messages. Keep existing login/logout functionality intact.
+- [x] **4 (GREEN, 30 min; rules W2.1–W2.10, W3.1–W3.4; AC W2-a–W2-k, W3-a–W3-d):** Implement the chat interface, message handling, typing state, errors, and sources in React client components under `web/app/`. Add the conversation area, message input, Send button, typing indicator, and error area. Implement message validation, busy-state protection, disabled Send while working, typing visibility, backend chat requests containing only `{chat_id, message}`, and friendly error handling. Render assistant replies and sources as React text. Display sources only below the answer that returned them. Do not carry sources or ticket details between messages. Keep existing login/logout functionality intact.
 
   **Files:** `web/app/*.tsx`, `web/app/globals.css`
 

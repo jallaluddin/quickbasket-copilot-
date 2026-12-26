@@ -1,13 +1,20 @@
 "use client";
 
 import type { FormEvent } from "react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 const INVALID_LOGIN_MESSAGE = "Wrong customer ID or digits.";
 const EMPTY_FIELDS_MESSAGE =
   "Enter your customer ID and the last 4 digits of your phone number.";
 const GENERIC_ERROR_MESSAGE =
   "Unable to log in right now. Please try again.";
+const EMPTY_MESSAGE_ERROR = "Please enter a message.";
+const CHAT_ERROR_MESSAGE =
+  "Sorry, we could not send your message. Please try again.";
+const RATE_LIMIT_MESSAGE =
+  "Sorry, you have sent too many messages. Please try again in a few minutes.";
+const SESSION_EXPIRED_MESSAGE =
+  "Sorry, your session has ended. Please log in again.";
 
 type Session = {
   token: string;
@@ -22,11 +29,268 @@ type LoginResponse = {
   detail?: unknown;
 };
 
+type ChatMessage = {
+  id: number;
+  role: "user" | "assistant";
+  text: string;
+  sources: string[];
+};
+
+type ChatResponse = {
+  reply?: unknown;
+  sources?: unknown;
+};
+
 function readLoginResponse(value: unknown): LoginResponse {
   if (typeof value !== "object" || value === null) {
     return {};
   }
   return value as LoginResponse;
+}
+
+function readChatResponse(value: unknown): ChatResponse {
+  if (typeof value !== "object" || value === null) {
+    return {};
+  }
+  return value as ChatResponse;
+}
+
+function readChatSources(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.filter(
+    (item): item is string =>
+      typeof item === "string" && item.trim().length > 0,
+  );
+}
+
+function normalizeMessage(message: string): string {
+  return message.trim();
+}
+
+function createChatId(): string {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return `chat-${crypto.randomUUID()}`;
+  }
+  return `chat-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function ChatScreen({
+  session,
+  onLogout,
+}: {
+  session: Session;
+  onLogout: () => Promise<void>;
+}) {
+  const [chatId] = useState<string>(() => createChatId());
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [draft, setDraft] = useState("");
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [isSending, setIsSending] = useState(false);
+  const nextMessageId = useRef(1);
+
+  async function handleSend(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (isSending) {
+      return;
+    }
+
+    const trimmedMessage = normalizeMessage(draft);
+    if (!trimmedMessage) {
+      setChatError(EMPTY_MESSAGE_ERROR);
+      return;
+    }
+
+    setChatError(null);
+    setIsSending(true);
+    setDraft("");
+
+    const userMessage: ChatMessage = {
+      id: nextMessageId.current,
+      role: "user",
+      text: trimmedMessage,
+      sources: [],
+    };
+    nextMessageId.current += 1;
+    setMessages((current) => [...current, userMessage]);
+
+    try {
+      const response = await fetch("/api/chat", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.token}`,
+        },
+        body: JSON.stringify({
+          chat_id: chatId,
+          message: trimmedMessage,
+        }),
+      });
+
+      const payload = readChatResponse(
+        await response.json().catch(() => ({})),
+      );
+
+      if (response.status === 401) {
+        setChatError(SESSION_EXPIRED_MESSAGE);
+        return;
+      }
+      if (response.status === 429) {
+        setChatError(RATE_LIMIT_MESSAGE);
+        return;
+      }
+      if (!response.ok) {
+        setChatError(CHAT_ERROR_MESSAGE);
+        return;
+      }
+
+      const replyText =
+        typeof payload.reply === "string" && payload.reply.trim()
+          ? payload.reply
+          : CHAT_ERROR_MESSAGE;
+      const nextSources = readChatSources(payload.sources);
+      const assistantMessage: ChatMessage = {
+        id: nextMessageId.current,
+        role: "assistant",
+        text: replyText,
+        sources: nextSources,
+      };
+      nextMessageId.current += 1;
+      setMessages((current) => [...current, assistantMessage]);
+    } catch {
+      setChatError(CHAT_ERROR_MESSAGE);
+    } finally {
+      setIsSending(false);
+    }
+  }
+
+  return (
+    <section
+      aria-labelledby="chat-title"
+      className="flex w-full max-w-2xl flex-col rounded-3xl border border-emerald-100 bg-white p-5 shadow-xl shadow-emerald-900/10 sm:p-8"
+    >
+      <header className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <p className="text-sm font-semibold uppercase tracking-[0.2em] text-emerald-700">
+            QuickBasket Support
+          </p>
+          <h1
+            id="chat-title"
+            className="mt-2 text-2xl font-semibold tracking-tight text-slate-900 sm:text-3xl"
+          >
+            Customer support chat
+          </h1>
+          <p className="mt-1 text-sm leading-6 text-slate-600">
+            Signed in as {session.name} ({session.customerId})
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            void onLogout();
+          }}
+          className="flex min-h-12 items-center justify-center rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-800 transition hover:border-slate-400 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:ring-offset-2"
+        >
+          Log out
+        </button>
+      </header>
+
+      <div
+        role="log"
+        aria-live="polite"
+        aria-label="Conversation"
+        className="mt-6 flex max-h-[60vh] min-h-64 flex-col gap-3 overflow-y-auto rounded-2xl border border-slate-200 bg-slate-50 p-3 sm:p-4"
+      >
+        {messages.length === 0 ? (
+          <p className="text-sm leading-6 text-slate-600">
+            Ask a question about your QuickBasket orders or help topics.
+          </p>
+        ) : (
+          messages.map((message) => (
+            <article
+              key={message.id}
+              className={
+                message.role === "user"
+                  ? "ml-auto max-w-[85%] rounded-2xl bg-emerald-700 px-4 py-3 text-sm leading-6 text-white"
+                  : "mr-auto max-w-[85%] rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm leading-6 text-slate-800"
+              }
+            >
+              <p className="break-words whitespace-pre-wrap">
+                {message.text}
+              </p>
+              {message.sources.length > 0 ? (
+                <div className="mt-3 border-t border-slate-200 pt-3">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    Sources
+                  </p>
+                  <ul className="mt-1 space-y-1">
+                    {message.sources.map((source) => (
+                      <li
+                        key={source}
+                        className="break-words text-xs leading-5 text-slate-600"
+                      >
+                        {source}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+            </article>
+          ))
+        )}
+        {isSending ? (
+          <p
+            role="status"
+            className="mr-auto rounded-2xl border border-slate-200 bg-white px-4 py-2 text-sm text-slate-600"
+          >
+            typing…
+          </p>
+        ) : null}
+      </div>
+
+      {chatError ? (
+        <p
+          role="alert"
+          aria-live="assertive"
+          className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm leading-6 text-rose-800"
+        >
+          {chatError}
+        </p>
+      ) : null}
+
+      <form onSubmit={handleSend} noValidate className="mt-4 space-y-3">
+        <div>
+          <label
+            htmlFor="message-input"
+            className="block text-sm font-medium text-slate-800"
+          >
+            Message
+          </label>
+          <input
+            id="message-input"
+            name="message"
+            type="text"
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            placeholder="Type your message"
+            autoComplete="off"
+            className="mt-2 block min-h-12 w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-base text-slate-900 shadow-sm outline-none transition placeholder:text-slate-400 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20"
+          />
+        </div>
+        <button
+          type="submit"
+          disabled={isSending}
+          className="flex min-h-12 w-full items-center justify-center rounded-xl bg-emerald-700 px-5 py-3 text-base font-semibold text-white shadow-sm transition hover:bg-emerald-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          {isSending ? "Sending…" : "Send"}
+        </button>
+      </form>
+    </section>
+  );
 }
 
 export default function LoginForm() {
@@ -119,40 +383,7 @@ export default function LoginForm() {
   }
 
   if (session) {
-    return (
-      <section
-        aria-labelledby="session-title"
-        className="w-full max-w-md rounded-3xl border border-emerald-100 bg-white p-8 shadow-xl shadow-emerald-900/10 sm:p-10"
-      >
-        <div className="mb-8">
-          <p className="text-sm font-semibold uppercase tracking-[0.2em] text-emerald-700">
-            QuickBasket Support
-          </p>
-          <h1
-            id="session-title"
-            className="mt-2 text-3xl font-semibold tracking-tight text-slate-900"
-          >
-            Welcome, {session.name}
-          </h1>
-          <p className="mt-2 text-sm leading-6 text-slate-600">
-            You are signed in as {session.customerId}.
-          </p>
-        </div>
-
-        <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 text-sm leading-6 text-slate-700">
-          Your session is active in this browser tab only. Refreshing or
-          closing the page signs you out.
-        </div>
-
-        <button
-          type="button"
-          onClick={handleLogout}
-          className="mt-6 flex min-h-12 w-full items-center justify-center rounded-xl border border-slate-300 bg-white px-5 py-3 text-base font-semibold text-slate-800 transition hover:border-slate-400 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:ring-offset-2"
-        >
-          Log out
-        </button>
-      </section>
-    );
+    return <ChatScreen session={session} onLogout={handleLogout} />;
   }
 
   return (
