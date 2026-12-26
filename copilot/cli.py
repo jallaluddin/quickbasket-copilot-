@@ -299,6 +299,171 @@ def _run_staff_status_command(ticket_id: str, status: str) -> int:
     return 0
 
 
+def _run_staff_ticket_command(ticket_id: str) -> int:
+    """Show all details of a ticket to staff."""
+
+    try:
+        from copilot.tickets import TicketDesk
+    except ModuleNotFoundError as error:
+        if error.name == "copilot.tickets":
+            print("The Feature 06 ticket desk is not available.")
+            return 1
+        raise
+
+    db_path = os.getenv("DB_PATH", "db/quickbasket.db")
+    desk = TicketDesk(db_path=db_path)
+
+    ticket = desk.get(ticket_id)
+    if ticket is None:
+        print(f"Ticket {ticket_id} not found.")
+        return 1
+
+    for key, value in ticket.items():
+        if value is not None and value != "":
+            print(f"{key}: {value}")
+    return 0
+
+
+def _run_staff_tickets_command() -> int:
+    """List open tickets, urgent first then oldest."""
+
+    try:
+        from copilot.tickets import TicketDesk
+    except ModuleNotFoundError as error:
+        if error.name == "copilot.tickets":
+            print("The Feature 06 ticket desk is not available.")
+            return 1
+        raise
+
+    db_path = os.getenv("DB_PATH", "db/quickbasket.db")
+    desk = TicketDesk(db_path=db_path)
+
+    tickets = desk.open_tickets()
+    for ticket in tickets:
+        print(
+            f"{ticket['ticket_id']} | {ticket['customer_id']} | "
+            f"{ticket['priority']} | {ticket['status']} | {ticket['summary']}"
+        )
+    return 0
+
+
+def _run_staff_reply_command(ticket_id: str, text: str) -> int:
+    """Save a masked staff reply to a ticket."""
+
+    try:
+        from copilot.tickets import TicketDesk
+    except ModuleNotFoundError as error:
+        if error.name == "copilot.tickets":
+            print("The Feature 06 ticket desk is not available.")
+            return 1
+        raise
+
+    db_path = os.getenv("DB_PATH", "db/quickbasket.db")
+    desk = TicketDesk(db_path=db_path)
+
+    ticket = desk.get(ticket_id)
+    if ticket is None:
+        print(f"Ticket {ticket_id} not found.")
+        return 1
+
+    customer_id = str(ticket.get("customer_id", ""))
+
+    result = desk.reply(ticket_id, text)
+    if not result.get("ok"):
+        print(result.get("error", "Reply could not be saved."))
+        return 1
+
+    log_event(
+        DEFAULT_LOG_PATH,
+        "ticket_updated",
+        level="INFO",
+        customer_id=customer_id,
+        ticket_id=ticket_id,
+        status="waiting_on_customer",
+    )
+    return 0
+
+
+def _run_staff_approve_command(ticket_id: str) -> int:
+    """Approve a refund ticket after rechecking all refund rules."""
+
+    try:
+        from copilot.tickets import TicketDesk, approve_refund_ticket
+    except ModuleNotFoundError as error:
+        if error.name == "copilot.tickets":
+            print("The Feature 06 ticket desk is not available.")
+            return 1
+        raise
+
+    db_path = os.getenv("DB_PATH", "db/quickbasket.db")
+    desk = TicketDesk(db_path=db_path)
+
+    ticket = desk.get(ticket_id)
+    if ticket is None:
+        print(f"Ticket {ticket_id} not found.")
+        return 1
+
+    customer_id = str(ticket.get("customer_id", ""))
+    store = Store(data_dir="data", db_path=db_path)
+
+    result = approve_refund_ticket(desk, store, ticket_id)
+    if not result.get("ok"):
+        print(result.get("error", "Refund could not be approved."))
+        return 1
+
+    log_event(
+        DEFAULT_LOG_PATH,
+        "refund_paid",
+        level="INFO",
+        customer_id=customer_id,
+        ticket_id=ticket_id,
+        refund_id=result["refund_id"],
+        amount=result["amount"],
+    )
+    print(
+        f"Refund approved: {result['refund_id']} for Rs {result['amount']}."
+    )
+    return 0
+
+
+def _run_staff_reject_command(ticket_id: str, reason: str) -> int:
+    """Reject a refund ticket with a required reason."""
+
+    try:
+        from copilot.tickets import TicketDesk, reject_refund_ticket
+    except ModuleNotFoundError as error:
+        if error.name == "copilot.tickets":
+            print("The Feature 06 ticket desk is not available.")
+            return 1
+        raise
+
+    db_path = os.getenv("DB_PATH", "db/quickbasket.db")
+    desk = TicketDesk(db_path=db_path)
+
+    ticket = desk.get(ticket_id)
+    if ticket is None:
+        print(f"Ticket {ticket_id} not found.")
+        return 1
+
+    customer_id = str(ticket.get("customer_id", ""))
+
+    try:
+        reject_refund_ticket(desk, ticket_id, reason)
+    except ValueError as error:
+        print(str(error))
+        return 1
+
+    log_event(
+        DEFAULT_LOG_PATH,
+        "ticket_updated",
+        level="INFO",
+        customer_id=customer_id,
+        ticket_id=ticket_id,
+        status="resolved",
+    )
+    return 0
+
+
 def _run_rebuild_index_command() -> int:
     """Rebuild the help index and print the page and chunk counts."""
 
@@ -350,6 +515,32 @@ def build_parser() -> argparse.ArgumentParser:
     status_parser.add_argument("ticket_id")
     status_parser.add_argument("status")
 
+    ticket_parser = staff_subparsers.add_parser(
+        "ticket", help="Show all details of a ticket."
+    )
+    ticket_parser.add_argument("ticket_id")
+
+    reply_parser = staff_subparsers.add_parser(
+        "reply", help="Reply to a ticket."
+    )
+    reply_parser.add_argument("ticket_id")
+    reply_parser.add_argument("text")
+
+    approve_parser = staff_subparsers.add_parser(
+        "approve", help="Approve a refund ticket."
+    )
+    approve_parser.add_argument("ticket_id")
+
+    reject_parser = staff_subparsers.add_parser(
+        "reject", help="Reject a refund ticket."
+    )
+    reject_parser.add_argument("ticket_id")
+    reject_parser.add_argument("reason")
+
+    tickets_parser = staff_subparsers.add_parser(
+        "tickets", help="List open tickets."
+    )
+
     return parser
 
 
@@ -367,6 +558,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "staff":
         if args.staff_command == "status":
             return _run_staff_status_command(args.ticket_id, args.status)
+        if args.staff_command == "ticket":
+            return _run_staff_ticket_command(args.ticket_id)
+        if args.staff_command == "tickets":
+            return _run_staff_tickets_command()
+        if args.staff_command == "reply":
+            return _run_staff_reply_command(args.ticket_id, args.text)
+        if args.staff_command == "approve":
+            return _run_staff_approve_command(args.ticket_id)
+        if args.staff_command == "reject":
+            return _run_staff_reject_command(args.ticket_id, args.reason)
         return 0
     parser.print_help()
 

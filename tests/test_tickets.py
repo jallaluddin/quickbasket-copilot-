@@ -2359,29 +2359,34 @@ def test_T11_a(
             customer_id="C-101",
             reason="asked_for_human",
             summary=f"Normal ticket {index}",
+            order_id=f"QB-100{index + 1}",
         )
         assert created.get("ok") is True, created
     urgent_one = desk.create(
         customer_id="C-101",
         reason="safety",
         summary="Urgent older",
+        order_id="QB-1005",
     )
     urgent_two = desk.create(
         customer_id="C-101",
         reason="safety",
         summary="Urgent newer",
+        order_id="QB-1006",
     )
     assert urgent_one.get("ok") is True and urgent_two.get("ok") is True
     resolved = desk.create(
         customer_id="C-101",
         reason="asked_for_human",
         summary="Resolved ticket",
+        order_id="QB-1007",
     )
     assert desk.set_status(resolved["ticket_id"], "resolved").get("ok") is True
     closed = desk.create(
         customer_id="C-101",
         reason="asked_for_human",
         summary="Closed ticket",
+        order_id="QB-1008",
     )
     assert desk.set_status(closed["ticket_id"], "resolved").get("ok") is True
     assert desk.set_status(closed["ticket_id"], "closed").get("ok") is True
@@ -2389,6 +2394,7 @@ def test_T11_a(
         customer_id="C-101",
         reason="asked_for_human",
         summary="Waiting ticket",
+        order_id="QB-1009",
     )
     assert (
         desk.set_status(waiting["ticket_id"], "waiting_on_customer").get("ok")

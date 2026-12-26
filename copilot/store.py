@@ -56,7 +56,11 @@ CREATE TABLE IF NOT EXISTS tickets (
     staff_reply TEXT DEFAULT '',
     internal_note TEXT DEFAULT '',
     triage_language TEXT DEFAULT 'english',
-    needs_human INTEGER DEFAULT 0
+    needs_human INTEGER DEFAULT 0,
+    refund_sku TEXT,
+    refund_amount INTEGER,
+    refund_reason TEXT,
+    refund_id TEXT
 )
 """
 _REFUND_TABLE = """
@@ -403,7 +407,7 @@ class Store:
                 "order_id": result["order_id"],
                 "sku": result["sku"],
                 "amount": result["amount"],
-                "refund_reason": result["reason"],
+                "reason": result["reason"],
                 "line_refunded": 1,
             }
             if self._db is not None:
@@ -419,7 +423,7 @@ class Store:
                         refund_record["order_id"],
                         refund_record["sku"],
                         refund_record["amount"],
-                        refund_record["refund_reason"],
+                        refund_record["reason"],
                         refund_record["line_refunded"],
                     ),
                 )

@@ -113,18 +113,10 @@ CREATE TABLE IF NOT EXISTS tickets (
     staff_reply TEXT DEFAULT '',
     internal_note TEXT DEFAULT '',
     triage_language TEXT DEFAULT 'english',
-    needs_human INTEGER DEFAULT 0
-)
-"""
-_REFUND_TABLE = """
-CREATE TABLE IF NOT EXISTS refunds (
-    ticket_id TEXT PRIMARY KEY,
-    customer_id TEXT NOT NULL,
-    order_id TEXT NOT NULL,
-    sku TEXT NOT NULL,
-    amount INTEGER NOT NULL,
-    refund_reason TEXT NOT NULL,
-    line_refunded INTEGER DEFAULT 0,
+    needs_human INTEGER DEFAULT 0,
+    refund_sku TEXT,
+    refund_amount INTEGER,
+    refund_reason TEXT,
     refund_id TEXT
 )
 """
@@ -220,7 +212,6 @@ class TicketDesk:
         self._db = sqlite3.connect(db_path, check_same_thread=False, timeout=30.0)
         self._db.row_factory = sqlite3.Row
         self._db.executescript(_TICKET_TABLE)
-        self._db.executescript(_REFUND_TABLE)
         self._db.executescript(_COUNTER_TABLE)
         self._db.execute(
             "INSERT OR IGNORE INTO counters (name, value) VALUES ('ticket', 1)"
@@ -338,11 +329,10 @@ class TicketDesk:
                 sku_normalized = str(refund.get("sku", "")).strip().upper()
                 row = self._db.execute(
                     """
-                    SELECT t.ticket_id FROM tickets t
-                    JOIN refunds r ON r.ticket_id = t.ticket_id
-                    WHERE t.customer_id = ? AND t.order_id = ?
-                      AND UPPER(r.sku) = ?
-                      AND t.status NOT IN ('resolved', 'closed')
+                    SELECT ticket_id FROM tickets
+                    WHERE customer_id = ? AND order_id = ?
+                      AND UPPER(refund_sku) = ?
+                      AND status NOT IN ('resolved', 'closed')
                     """,
                     (customer_id, canonical_order_id, sku_normalized),
                 ).fetchone()
@@ -402,12 +392,20 @@ class TicketDesk:
             # --- Create new ticket ---
             ticket_id = f"T-{self._next_ticket:04d}"
             self._next_ticket += 1
+            refund_sku = None
+            refund_amount = None
+            refund_reason = None
+            if refund is not None and reason == "refund_review":
+                refund_sku = str(refund.get("sku", ""))
+                refund_amount = int(refund.get("amount", 0))
+                refund_reason = str(refund.get("refund_reason", ""))
             self._db.execute(
                 "INSERT INTO tickets "
                 "(ticket_id, customer_id, order_id, category, priority, status, "
                 "reason, summary, chat_summary, created_time, updated_time, "
-                "staff_reply, internal_note, triage_language, needs_human) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "staff_reply, internal_note, triage_language, needs_human, "
+                "refund_sku, refund_amount, refund_reason, refund_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     ticket_id,
                     customer_id,
@@ -424,25 +422,12 @@ class TicketDesk:
                     "",
                     "english",
                     1 if needs_human else 0,
+                    refund_sku,
+                    refund_amount,
+                    refund_reason,
+                    None,
                 ),
             )
-            if refund is not None and reason == "refund_review":
-                self._db.execute(
-                    "INSERT INTO refunds "
-                    "(ticket_id, customer_id, order_id, sku, amount, refund_reason, "
-                    "line_refunded, refund_id) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        ticket_id,
-                        customer_id,
-                        canonical_order_id or "",
-                        str(refund.get("sku", "")),
-                        int(refund.get("amount", 0)),
-                        str(refund.get("refund_reason", "")),
-                        0,
-                        None,
-                    ),
-                )
             self._db.execute(
                 "UPDATE counters SET value = ? WHERE name = 'ticket'",
                 (self._next_ticket,),
@@ -454,13 +439,7 @@ class TicketDesk:
         """Return every field of a ticket, or None when it does not exist."""
 
         row = self._db.execute(
-            """
-            SELECT t.*, r.sku AS refund_sku, r.amount AS refund_amount,
-                   r.refund_reason AS refund_reason, r.refund_id AS refund_id
-            FROM tickets t
-            LEFT JOIN refunds r ON r.ticket_id = t.ticket_id
-            WHERE t.ticket_id = ?
-            """,
+            "SELECT * FROM tickets WHERE ticket_id = ?",
             (ticket_id,),
         ).fetchone()
         if row is None:
@@ -559,6 +538,84 @@ class TicketDesk:
             )
             self._db.commit()
         return {"ok": True}
+
+
+def approve_refund_ticket(
+    desk: Any, store: Any, ticket_id: str
+) -> dict[str, Any]:
+    """Approve a refund ticket after rechecking all refund rules.
+
+    Rechecks all R7-R13 refund rules through ``store.issue_refund``. On
+    success, pays the refund, records the refund ID, and resolves the ticket.
+    On failure, returns an error and nothing is paid or changed.
+    """
+
+    ticket = desk.get(ticket_id)
+    if ticket is None:
+        return {"ok": False, "error": "Ticket not found."}
+
+    sku = ticket.get("refund_sku")
+    amount = ticket.get("refund_amount")
+    refund_reason = ticket.get("refund_reason")
+    order_id = ticket.get("order_id")
+    customer_id = ticket.get("customer_id")
+
+    if not sku or not order_id or not refund_reason:
+        return {"ok": False, "error": "Not a refund ticket."}
+
+    # Recheck all refund rules through the store.
+    result = store.issue_refund(order_id, sku, refund_reason)
+    if not result.get("ok"):
+        return {"ok": False, "error": result.get("error", "Refund is not eligible.")}
+
+    refund_id = str(result["refund_id"])
+    paid_amount = int(result["amount"])
+
+    # Record the refund ID on the ticket and resolve it.
+    now = _now()
+    with desk._lock:
+        desk._db.execute(
+            "UPDATE tickets SET refund_id = ?, status = 'resolved', "
+            "updated_time = ?, staff_reply = ? WHERE ticket_id = ?",
+            (
+                refund_id,
+                now,
+                "Refund approved and paid.",
+                ticket_id,
+            ),
+        )
+        desk._db.commit()
+
+    return {"ok": True, "refund_id": refund_id, "amount": paid_amount}
+
+
+def reject_refund_ticket(
+    desk: Any, ticket_id: str, reason: str
+) -> dict[str, Any]:
+    """Reject a refund ticket with a required reason.
+
+    Masks the reason, saves it as the staff reply, and resolves the ticket.
+    Refuses an empty reason without changes.
+    """
+
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("Rejection reason is required.")
+
+    ticket = desk.get(ticket_id)
+    if ticket is None:
+        raise ValueError("Ticket not found.")
+
+    masked_reason = mask_pii(reason.strip())
+    now = _now()
+    with desk._lock:
+        desk._db.execute(
+            "UPDATE tickets SET staff_reply = ?, status = 'resolved', "
+            "updated_time = ? WHERE ticket_id = ?",
+            (masked_reason, now, ticket_id),
+        )
+        desk._db.commit()
+
+    return {"ok": True, "ticket_id": ticket_id, "status": "resolved"}
 
 
 def _priority_rank(priority: str) -> int:
