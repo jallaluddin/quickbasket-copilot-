@@ -262,6 +262,43 @@ def _run_chat_command() -> int:
     return 0
 
 
+def _run_staff_status_command(ticket_id: str, status: str) -> int:
+    """Change a ticket status through the staff desk and log the update."""
+
+    try:
+        from copilot.tickets import TicketDesk
+    except ModuleNotFoundError as error:
+        if error.name == "copilot.tickets":
+            print("The Feature 06 ticket desk is not available.")
+            return 1
+        raise
+
+    db_path = os.getenv("DB_PATH", "db/quickbasket.db")
+    desk = TicketDesk(db_path=db_path)
+
+    ticket = desk.get(ticket_id)
+    if ticket is None:
+        print(f"Ticket {ticket_id} not found.")
+        return 1
+
+    customer_id = str(ticket.get("customer_id", ""))
+
+    result = desk.set_status(ticket_id, status)
+    if not result.get("ok"):
+        print(result.get("error", "Status transition not allowed."))
+        return 1
+
+    log_event(
+        DEFAULT_LOG_PATH,
+        "ticket_updated",
+        level="INFO",
+        customer_id=customer_id,
+        ticket_id=ticket_id,
+        status=status,
+    )
+    return 0
+
+
 def _run_rebuild_index_command() -> int:
     """Rebuild the help index and print the page and chunk counts."""
 
@@ -303,6 +340,16 @@ def build_parser() -> argparse.ArgumentParser:
         "rebuild-index",
         help="Rebuild the help-center index from the Markdown help pages.",
     )
+
+    staff_parser = subparsers.add_parser("staff", help="Staff desk commands.")
+    staff_subparsers = staff_parser.add_subparsers(dest="staff_command")
+
+    status_parser = staff_subparsers.add_parser(
+        "status", help="Change a ticket status."
+    )
+    status_parser.add_argument("ticket_id")
+    status_parser.add_argument("status")
+
     return parser
 
 
@@ -317,8 +364,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_logs_command(DEFAULT_LOG_PATH, args.last)
     if args.command == "rebuild-index":
         return _run_rebuild_index_command()
+    if args.command == "staff":
+        if args.staff_command == "status":
+            return _run_staff_status_command(args.ticket_id, args.status)
+        return 0
     parser.print_help()
-    return 0
 
 
 if __name__ == "__main__":
