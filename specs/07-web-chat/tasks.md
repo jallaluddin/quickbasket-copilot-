@@ -36,7 +36,7 @@
 
   **Done when:** All 12 Task 5 tests pass. Ticket API contracts, ownership, privacy, handover, and reuse checks pass. Existing tests remain green. Browser rendering and interaction are reserved for Task 9.
 
-- [ ] **7 (RED, 20 min; rules W7.1–W7.3, W8.4–W8.5; AC W7-a–W7-c, W8-d–W8-e):** Add five automated API and frontend contract tests for New chat and mobile responsiveness. Test backend conversation isolation using a fresh chat ID and `FakeChatModel.received_messages`. Add contract checks for the New chat control and handler, viewport metadata, Tailwind responsive classes, flexible layout, text wrapping, touch-target sizing of at least 44 px, and readable font sizes. Do not claim static CSS checks prove the actual phone layout has no overflow. Do not implement production files.
+- [x] **7 (RED, 20 min; rules W7.1–W7.3, W8.4–W8.5; AC W7-a–W7-c, W8-d–W8-e):** Add five automated API and frontend contract tests for New chat and mobile responsiveness. Test backend conversation isolation using a fresh chat ID and `FakeChatModel.received_messages`. Add contract checks for the New chat control and handler, viewport metadata, Tailwind responsive classes, flexible layout, text wrapping, touch-target sizing of at least 44 px, and readable font sizes. Do not claim static CSS checks prove the actual phone layout has no overflow. Do not implement production files.
 
   **Files:** `tests/test_web_chat.py`
 

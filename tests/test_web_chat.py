@@ -1327,3 +1327,244 @@ def test_W6_c_open_handover_ticket_is_reused_without_overwriting_fields(
     source = _chat_ui_source()
     assert "message.ticket" in source
     assert "ticket.ticket_id" in source
+
+
+# Task 7 (RED): W7-a..W7-c and W8-d..W8-e New chat and mobile responsive
+# contracts.
+#
+# The backend test exercises the real FastAPI route with offline fakes.
+# Frontend contract checks inspect source text and Tailwind class names only;
+# they do not prove that the page fits or behaves correctly at runtime. Real
+# 375 px browser verification is reserved for Task 9.
+
+
+def _function_source(source: str, function_name: str) -> str:
+    """Return a named function's source block using brace matching."""
+
+    match = re.search(
+        rf"\bfunction\s+{re.escape(function_name)}\s*\(", source
+    )
+    assert match is not None, f"Function {function_name} not found."
+    paren_start = match.end() - 1
+    depth = 0
+    paren_end = -1
+    for index in range(paren_start, len(source)):
+        char = source[index]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                paren_end = index
+                break
+    assert paren_end != -1, f"Function {function_name} has no closing paren."
+    brace_start = source.index("{", paren_end)
+    depth = 0
+    for index in range(brace_start, len(source)):
+        char = source[index]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return source[match.start() : index + 1]
+    raise AssertionError(f"Function {function_name} has no closing brace.")
+
+
+def _jsx_tag_classes(
+    source: str, tags: tuple[str, ...]
+) -> list[tuple[str, str]]:
+    """Return static JSX (tag, className) pairs for the requested tags."""
+
+    normalized = source.replace("=>", "==")
+    pattern = re.compile(
+        r"<(?P<tag>" + "|".join(re.escape(tag) for tag in tags) + r")\b"
+        r"[^>]*>",
+        re.DOTALL,
+    )
+    results: list[tuple[str, str]] = []
+    for match in pattern.finditer(normalized):
+        classes = re.search(
+            r'className="([^"]*)"', match.group(0)
+        )
+        if classes is not None:
+            results.append((match.group("tag"), classes.group(1)))
+    return results
+
+
+def _has_touch_target(classes: str) -> bool:
+    """Return True when Tailwind classes provide at least a 44 px height."""
+
+    if re.search(r"\b(?:min-h|h)-(?:11|12|13|14|16)\b", classes):
+        return True
+    for value in re.findall(
+        r"\b(?:min-h|h)-\[(\d+(?:\.\d+)?)px\]", classes
+    ):
+        if float(value) >= 44:
+            return True
+    return False
+
+
+def test_W7_a_new_chat_control_clears_chat_state_and_focuses_input() -> None:
+    source = _chat_ui_source()
+
+    assert "New chat" in source
+    assert "handleNewChat" in source
+    assert source.count("handleNewChat") >= 2
+    normalized = source.replace("=>", "==")
+    new_chat_button = re.search(
+        r"<button\b[^>]*>[\s\S]*?New chat[\s\S]*?</button>",
+        normalized,
+    )
+    assert new_chat_button is not None
+    assert "handleNewChat" in new_chat_button.group(0)
+
+    handler = _function_source(source, "handleNewChat")
+    assert "setMessages([])" in handler
+    assert 'setDraft("")' in handler
+    assert "setChatError(null)" in handler
+    assert "setIsSending(false)" in handler
+    assert "setShowTickets(false)" in handler
+    assert re.search(r"setChatId\(\s*createChatId\(\)\s*\)", handler)
+    assert "setSession(null)" not in handler
+    assert "onLogout" not in handler
+    assert "messageInputRef.current?.focus()" in handler
+    assert "useRef<HTMLInputElement>" in source
+    assert "ref={messageInputRef}" in source
+
+
+def test_W7_b_new_chat_id_has_no_earlier_visible_or_model_messages(
+    tmp_path: Path,
+) -> None:
+    model = FakeChatModel(
+        responses=[
+            AIMessage(content="Reply in chat one."),
+            AIMessage(content="Reply in chat two."),
+        ]
+    )
+    h = _chat_harness(tmp_path, model=model)
+    token = _login_token(h.client)
+
+    first = _post_chat(
+        h.client, token, "CHAT-ONE-ONLY-MARKER", "chat-one"
+    )
+    second = _post_chat(
+        h.client, token, "CHAT-TWO-MARKER", "chat-two"
+    )
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert first.json()["chat_id"] == "chat-one"
+    assert first.json()["reply"] == "Reply in chat one."
+    second_body = second.json()
+    assert second_body["chat_id"] == "chat-two"
+    assert second_body["reply"] == "Reply in chat two."
+    assert "CHAT-ONE-ONLY-MARKER" not in second.text
+    assert "Reply in chat one." not in second.text
+
+    assert len(h.model.received_messages) == 2
+    second_context = _joined_messages(h.model.received_messages[1])
+    assert "CHAT-TWO-MARKER" in second_context
+    assert "CHAT-ONE-ONLY-MARKER" not in second_context
+    assert "Reply in chat one." not in second_context
+
+    source = _chat_ui_source()
+    handler = _function_source(source, "handleNewChat")
+    assert "New chat" in source
+    assert "setMessages([])" in handler
+    assert 'setDraft("")' in handler
+    assert re.search(r"setChatId\(\s*createChatId\(\)\s*\)", handler)
+
+
+def test_W7_c_new_chat_has_fresh_memory_and_keeps_session_active(
+    tmp_path: Path,
+) -> None:
+    model = FakeChatModel(
+        responses=[
+            AIMessage(content="First chat first reply."),
+            AIMessage(content="First chat second reply."),
+            AIMessage(content="Fresh chat reply."),
+        ]
+    )
+    h = _chat_harness(tmp_path, model=model)
+    token = _login_token(h.client)
+
+    first = _post_chat(
+        h.client, token, "CHAT-ONE-FIRST-MARKER", "chat-memory-one"
+    )
+    second = _post_chat(
+        h.client, token, "CHAT-ONE-SECOND-MARKER", "chat-memory-one"
+    )
+    fresh = _post_chat(
+        h.client, token, "CHAT-TWO-FRESH-MARKER", "chat-memory-two"
+    )
+    for response in (first, second, fresh):
+        assert response.status_code == 200, response.text
+    fresh_body = fresh.json()
+    assert fresh_body["chat_id"] == "chat-memory-two"
+    assert fresh_body["reply"] == "Fresh chat reply."
+
+    assert len(h.model.received_messages) == 3
+    within_chat_context = _joined_messages(h.model.received_messages[1])
+    assert "CHAT-ONE-FIRST-MARKER" in within_chat_context
+    assert "CHAT-ONE-SECOND-MARKER" in within_chat_context
+    fresh_context = _joined_messages(h.model.received_messages[2])
+    assert "CHAT-TWO-FRESH-MARKER" in fresh_context
+    for old_text in (
+        "CHAT-ONE-FIRST-MARKER",
+        "CHAT-ONE-SECOND-MARKER",
+        "First chat first reply.",
+        "First chat second reply.",
+    ):
+        assert old_text not in fresh_context
+        assert old_text not in fresh.text
+
+    source = _chat_ui_source()
+    handler = _function_source(source, "handleNewChat")
+    assert "New chat" in source
+    assert re.search(r"setChatId\(\s*createChatId\(\)\s*\)", handler)
+    assert "setSession" not in handler
+    assert "onLogout" not in handler
+    assert "handleLogout" not in handler
+
+
+def test_W8_d_phone_layout_contracts_for_wrapping_scroll_and_flexibility() -> None:
+    source = _chat_ui_source()
+
+    assert re.search(r"\bsm:[a-z0-9-]+", source)
+    assert "w-full" in source
+    assert re.search(r"\bmax-w-(?:xs|sm|md|lg|xl|2xl|3xl|full)\b", source)
+    assert "flex-col" in source
+    assert "flex-wrap" in source
+    assert "break-words" in source
+    assert "whitespace-pre-wrap" in source
+    assert "overflow-y-auto" in source
+    assert "overflow-x-hidden" in source
+    assert "min-w-0" in source
+
+    tickets_panel = _function_source(source, "TicketsPanel")
+    assert "flex-wrap" in tickets_panel
+    assert "break-words" in tickets_panel
+    assert "min-w-0" in tickets_panel
+
+
+def test_W8_e_viewport_metadata_touch_targets_and_readable_text() -> None:
+    layout = _read(APP_ROOT / "layout.tsx")
+    source = _chat_ui_source()
+
+    assert "export const viewport" in layout
+    assert "device-width" in layout
+    assert re.search(r"initialScale\s*:\s*1\b", layout)
+    assert re.search(r"\bsm:[a-z0-9-]+", source)
+
+    interactive = _jsx_tag_classes(source, ("button", "input"))
+    assert len(interactive) >= 7
+    for tag, classes in interactive:
+        assert _has_touch_target(classes), (tag, classes)
+        assert re.search(
+            r"\btext-(?:sm|base|lg|xl|2xl|3xl)\b", classes
+        ), (tag, classes)
+
+    inputs = [classes for tag, classes in interactive if tag == "input"]
+    assert len(inputs) >= 3
+    for classes in inputs:
+        assert re.search(r"\btext-(?:base|lg|xl)\b", classes), classes
