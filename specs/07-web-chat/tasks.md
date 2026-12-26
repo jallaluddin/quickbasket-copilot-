@@ -48,7 +48,7 @@
 
   **Done when:** All five Task 7 tests pass. Contracts and backend conversation-isolation tests pass. Existing tests remain green. Actual mobile layout verification is reserved for Task 9.
 
-- [ ] **9 (FINAL, 30 min; rules W1.1–W8.5; AC W1-a–W8-e):** Perform final integration, full-suite testing, and real-browser verification. Run `uv run pytest -q` and confirm the complete offline test suite passes. Run `npm run lint` and `npm run build` in `web/`. Start the FastAPI backend with `uv run uvicorn copilot.api:create_app --factory --reload`, start Next.js with `npm run dev` in `web/`, and open `http://localhost:3000/`.
+- [x] **9 (FINAL, 30 min; rules W1.1–W8.5; AC W1-a–W8-e):** Perform final integration, full-suite testing, and real-browser verification. Run `uv run pytest -q` and confirm the complete offline test suite passes. Run `npm run lint` and `npm run build` in `web/`. Start the FastAPI backend with `uv run uvicorn copilot.api:create_app --factory --reload`, start Next.js with `npm run dev` in `web/`, and open `http://localhost:3000/`.
 
   **Manual browser verification:**
 
