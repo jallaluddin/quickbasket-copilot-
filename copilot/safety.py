@@ -63,8 +63,10 @@ def check_input(text: str) -> str | None:
         return "too_long"
 
     normalized = _normalize_for_match(text)
-    if any(phrase in normalized for phrase in _JAILBREAK_PHRASES):
-        return "jailbreak"
+    for phrase in _JAILBREAK_PHRASES:
+        pattern = r"(?<!\w)" + re.escape(phrase) + r"(?!\w)"
+        if re.search(pattern, normalized):
+            return "jailbreak"
     return None
 
 
