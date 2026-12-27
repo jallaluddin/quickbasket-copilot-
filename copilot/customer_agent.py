@@ -12,6 +12,7 @@ from langchain.agents import create_agent
 from langchain.agents.middleware import (
     AgentState,
     ModelCallLimitMiddleware,
+    ToolCallLimitMiddleware,
     after_agent,
     after_model,
     before_agent,
@@ -52,6 +53,11 @@ _MODEL_CALL_LIMIT = 8
 _MODEL_LIMIT_REPLY = (
     "Sorry, I reached the limit for this message. "
     "Please send a new message and I will continue helping you."
+)
+_REFUND_REQUEST_LIMIT = 2
+_REFUND_LIMIT_REPLY = (
+    "Sorry, I cannot process more refund requests in this chat. "
+    "Please start a new chat or contact support for further help."
 )
 _DEFAULT_TICKET_PRIORITIES = {
     "not_found": "normal",
@@ -137,6 +143,22 @@ class _PoliteModelCallLimit(ModelCallLimitMiddleware):
         update = super().before_model(state, runtime)
         if update and update.get("jump_to") == "end":
             update["messages"] = [AIMessage(content=_MODEL_LIMIT_REPLY)]
+        return update
+
+
+class _PoliteRefundLimit(ToolCallLimitMiddleware):
+    """Refund request limit that ends the chat with a polite QuickBasket reply."""
+
+    @hook_config(can_jump_to=["end"])
+    def after_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        update = super().after_model(state, runtime)
+        if update and update.get("jump_to") == "end":
+            update["messages"] = [
+                AIMessage(content=_REFUND_LIMIT_REPLY)
+                if isinstance(message, AIMessage)
+                else message
+                for message in update.get("messages", [])
+            ]
         return update
 
 
@@ -1159,6 +1181,11 @@ def build_customer_agent(
             prompt_leak_check,
             _PoliteModelCallLimit(
                 run_limit=_MODEL_CALL_LIMIT,
+                exit_behavior="end",
+            ),
+            _PoliteRefundLimit(
+                tool_name="request_refund",
+                thread_limit=_REFUND_REQUEST_LIMIT,
                 exit_behavior="end",
             ),
             log_message_out,
