@@ -3,6 +3,7 @@
 import importlib
 import os
 import secrets
+import time
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,16 @@ from copilot.logs import log_event
 from copilot.store import Store
 
 _WRONG_LOGIN_DETAIL = "Wrong customer ID or digits."
+_RATE_WINDOW_SECONDS = 10 * 60.0
+_DEFAULT_MAX_MESSAGES = 20
+_MAX_FAILED_LOGINS = 5
+_LOGIN_LOCK_SECONDS = 10 * 60.0
+_RATE_LIMIT_DETAIL = (
+    "Too many messages. Please wait a few minutes and try again."
+)
+_LOGIN_LOCKED_DETAIL = (
+    "Too many failed login attempts. Please wait 10 minutes and try again."
+)
 _PUBLIC_TICKET_FIELDS = (
     "ticket_id",
     "status",
@@ -78,6 +89,35 @@ def _new_token(sessions: dict[str, str]) -> str:
             and any(char.isdigit() for char in token)
         ):
             return token
+
+
+def _max_messages_setting(max_messages: int | None) -> int:
+    """Return the configured G15 per-customer rolling message limit."""
+
+    if max_messages is not None:
+        return int(max_messages)
+    raw = os.getenv("MAX_MESSAGES_PER_10_MIN", str(_DEFAULT_MAX_MESSAGES))
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(
+            "MAX_MESSAGES_PER_10_MIN must be a whole number."
+        ) from None
+
+
+def _login_key(customer_id: Any) -> str:
+    """Return a stable in-memory key for a submitted login customer ID."""
+
+    return customer_id if isinstance(customer_id, str) else str(customer_id)
+
+
+def _prune_timestamps(
+    timestamps: list[float], now: float, window_seconds: float
+) -> list[float]:
+    """Keep only timestamps still inside the rolling window."""
+
+    cutoff = now - window_seconds
+    return [timestamp for timestamp in timestamps if timestamp > cutoff]
 
 
 def _default_search() -> Any:
@@ -305,7 +345,7 @@ def create_app(
 ) -> FastAPI:
     """Create the QuickBasket customer backend with per-app sessions."""
 
-    del max_messages
+    max_messages_value = _max_messages_setting(max_messages)
     selected_model = model if model is not None else get_model()
     selected_store = store if store is not None else Store(today=store_today())
     selected_desk = desk if desk is not None else _default_desk()
@@ -323,6 +363,9 @@ def create_app(
         log_path=log_path,
     )
     sessions: dict[str, str] = {}
+    chat_window: dict[str, list[float]] = {}
+    login_failures: dict[str, list[float]] = {}
+    login_locks: dict[str, float] = {}
 
     app = FastAPI(title="QuickBasket Customer Assistant")
     app.add_middleware(
@@ -358,9 +401,41 @@ def create_app(
     def login(payload: LoginRequest) -> dict[str, str]:
         """Log in with a customer ID and the last four phone digits."""
 
+        now = time.monotonic()
+        login_key = _login_key(payload.customer_id)
+        lock_expiry = login_locks.get(login_key)
+        if lock_expiry is not None:
+            if now < lock_expiry:
+                log_event(
+                    log_path,
+                    "login",
+                    level="WARNING",
+                    ok=False,
+                    attempted_customer_id=_attempted_customer_id(
+                        payload.customer_id
+                    ),
+                )
+                raise HTTPException(
+                    status_code=429, detail=_LOGIN_LOCKED_DETAIL
+                )
+            login_locks.pop(login_key, None)
+            login_failures.pop(login_key, None)
+
+        recent_failures = _prune_timestamps(
+            login_failures.get(login_key, []),
+            now,
+            _RATE_WINDOW_SECONDS,
+        )
         if not check_login(
             selected_customers, payload.customer_id, payload.last4
         ):
+            if isinstance(payload.last4, str) and len(payload.last4) == 4:
+                recent_failures.append(now)
+                if len(recent_failures) >= _MAX_FAILED_LOGINS:
+                    login_locks[login_key] = now + _LOGIN_LOCK_SECONDS
+                    login_failures.pop(login_key, None)
+                else:
+                    login_failures[login_key] = recent_failures
             log_event(
                 log_path,
                 "login",
@@ -373,6 +448,9 @@ def create_app(
             raise HTTPException(
                 status_code=401, detail=_WRONG_LOGIN_DETAIL
             )
+
+        login_failures.pop(login_key, None)
+        login_locks.pop(login_key, None)
         customer_id = str(payload.customer_id)
         record = selected_customers[customer_id]
         token = _new_token(sessions)
@@ -408,6 +486,24 @@ def create_app(
         """Run one authenticated customer chat message."""
 
         customer_id, _ = session
+        now = time.monotonic()
+        recent_messages = _prune_timestamps(
+            chat_window.get(customer_id, []),
+            now,
+            _RATE_WINDOW_SECONDS,
+        )
+        if len(recent_messages) >= max_messages_value:
+            chat_window[customer_id] = recent_messages
+            log_event(
+                log_path,
+                "rate_limited",
+                level="WARNING",
+                customer_id=customer_id,
+            )
+            raise HTTPException(status_code=429, detail=_RATE_LIMIT_DETAIL)
+        recent_messages.append(now)
+        chat_window[customer_id] = recent_messages
+
         thread_id = f"{customer_id}:{payload.chat_id}"
         handover_ticket: dict[str, str] | None = None
         try:
