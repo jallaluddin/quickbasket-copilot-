@@ -24,7 +24,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.config import get_config
 
-from copilot.logs import log_event
+from copilot.logs import log_event, redact_secrets
 from copilot.safety import check_claimed_authority, check_input, mask_pii
 from copilot.store import Store, normalize_order_id
 
@@ -271,6 +271,26 @@ def _mask_content(content: Any) -> Any:
             else:
                 masked.append(block)
         return masked
+    return content
+
+
+def _redact_content(content: Any) -> Any:
+    """Redact configured secrets in content before a customer sees it."""
+
+    if isinstance(content, str):
+        return redact_secrets(content)
+    if isinstance(content, list):
+        redacted: list[Any] = []
+        for block in content:
+            if isinstance(block, str):
+                redacted.append(redact_secrets(block))
+            elif isinstance(block, dict) and isinstance(block.get("text"), str):
+                redacted.append(
+                    {**block, "text": redact_secrets(block["text"])}
+                )
+            else:
+                redacted.append(block)
+        return redacted
     return content
 
 
@@ -1008,10 +1028,10 @@ def chat_once(
     turn_messages = _current_turn_messages(messages)
     search_error = _search_tool_error(turn_messages)
     if search_error is not None:
-        raise ExpectedDependencyError(search_error)
+        raise ExpectedDependencyError(redact_secrets(search_error))
     sources, ticket = _extract_tool_results(turn_messages)
     return {
-        "reply": _reply_text(turn_messages),
+        "reply": redact_secrets(_reply_text(turn_messages)),
         "sources": sources,
         "ticket": ticket,
     }
@@ -1124,13 +1144,13 @@ def build_customer_agent(
     def pii_output(
         state: _GuardrailState, runtime: Any
     ) -> dict[str, Any] | None:
-        """Mask personal data in the reply before the customer sees it (G7)."""
+        """Mask personal data and secrets in the reply before the customer sees it."""
 
         messages = state.get("messages") or []
         if not messages or not isinstance(messages[-1], AIMessage):
             return None
         message = messages[-1]
-        content = _mask_content(message.content)
+        content = _redact_content(_mask_content(message.content))
         if content == message.content:
             return None
         return {"messages": [message.model_copy(update={"content": content})]}

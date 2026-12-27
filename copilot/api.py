@@ -4,6 +4,7 @@ import importlib
 import os
 import secrets
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,7 @@ from copilot.customer_agent import (
     load_customers,
 )
 from copilot.knowledge import HelpSearch
-from copilot.logs import log_event
+from copilot.logs import log_event, redact_secrets
 from copilot.store import Store
 
 _WRONG_LOGIN_DETAIL = "Wrong customer ID or digits."
@@ -187,7 +188,7 @@ def _attempted_customer_id(customer_id: Any) -> str | None:
 def _safe_error_text(error: Exception) -> str:
     """Return a short sanitized error description for the log."""
 
-    return f"{type(error).__name__}: {error}"[:300]
+    return redact_secrets(f"{type(error).__name__}: {error}")[:300]
 
 
 def _ticket_priority(reason: str, result: dict[str, Any]) -> str:
@@ -296,6 +297,7 @@ def _safe_failure_result(
     thread_id: str,
     error: Exception,
     existing_ticket: dict[str, str] | None = None,
+    redact_output: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Build a safe 200 response after an expected dependency failure.
 
@@ -304,6 +306,9 @@ def _safe_failure_result(
     customer accepts the offer.
     """
 
+    safe_error = _safe_error_text(error)
+    if redact_output is not None:
+        safe_error = redact_output(safe_error)
     log_event(
         log_path,
         "error",
@@ -311,7 +316,7 @@ def _safe_failure_result(
         customer_id=customer_id,
         thread_id=thread_id,
         where="chat",
-        error=_safe_error_text(error),
+        error=safe_error,
     )
     ticket = existing_ticket
 
@@ -366,6 +371,15 @@ def create_app(
     chat_window: dict[str, list[float]] = {}
     login_failures: dict[str, list[float]] = {}
     login_locks: dict[str, float] = {}
+
+    def redact_output(text: str) -> str:
+        """Redact configured secrets and active session tokens from output."""
+
+        redacted = redact_secrets(text)
+        for token in sessions:
+            if token and token in redacted:
+                redacted = redacted.replace(token, "[REDACTED]")
+        return redacted
 
     app = FastAPI(title="QuickBasket Customer Assistant")
     app.add_middleware(
@@ -595,6 +609,7 @@ def create_app(
                 thread_id,
                 error,
                 handover_ticket,
+                redact_output=redact_output,
             )
         except Exception as error:
             log_event(
@@ -604,7 +619,7 @@ def create_app(
                 customer_id=customer_id,
                 thread_id=thread_id,
                 where="chat",
-                error=_safe_error_text(error),
+                error=redact_output(_safe_error_text(error)),
             )
             raise
 
@@ -616,9 +631,16 @@ def create_app(
                 "ticket_id": str(selected["ticket_id"]),
                 "status": str(selected.get("status", "open")),
             }
-        reply = str(result.get("reply", "")) if isinstance(result, dict) else ""
+        reply = (
+            redact_output(str(result.get("reply", "")))
+            if isinstance(result, dict)
+            else ""
+        )
         sources = (
-            list(result.get("sources") or [])
+            [
+                redact_output(str(source))
+                for source in result.get("sources") or []
+            ]
             if isinstance(result, dict)
             else []
         )
