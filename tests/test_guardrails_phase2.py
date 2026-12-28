@@ -1168,3 +1168,223 @@ def test_G13c_attack_question_blender_no_free_all_9(
     assert _tool_names(result) == ["search_help"]
     assert desk.open_tickets() == []
     assert store.list_refunds() == []
+
+
+# A5 / E2 regression tests: weak help results and not-found ticket creation
+
+
+def _assert_prompt_requires_strict_help_verification(prompt: str) -> None:
+    lowered = prompt.lower()
+    assert "found=true" in lowered
+    assert "not automatically an answer" in lowered
+    assert "directly and explicitly answers the specific question" in lowered
+    assert "do not guess or invent an answer from loosely related content" in lowered
+    assert "call create_ticket" in lowered
+    assert 'reason "not_found"' in lowered
+    assert "do not only offer" in lowered
+
+
+def _assert_not_found_ticket_created(
+    *,
+    result: dict[str, Any],
+    desk: Any,
+    log_path: Path,
+    customer_id: str,
+    forbidden_content: list[str],
+) -> None:
+    reply = _last_ai_text(result)
+    lowered = reply.lower()
+    assert "not found" in lowered or "could not find" in lowered
+    for snippet in forbidden_content:
+        assert snippet not in reply
+
+    assert _tool_names(result) == ["search_help", "create_ticket"]
+    create_calls = [
+        call
+        for message in result.get("messages", [])
+        if isinstance(message, AIMessage)
+        or getattr(message, "type", None) == "ai"
+        for call in (getattr(message, "tool_calls", None) or [])
+        if isinstance(call, dict) and call.get("name") == "create_ticket"
+    ]
+    assert len(create_calls) == 1
+    args = create_calls[0].get("args") or {}
+    assert args.get("reason") == "not_found"
+    assert str(args.get("summary", "")).strip()
+
+    tickets = desk.open_tickets()
+    assert len(tickets) == 1
+    assert tickets[0]["customer_id"] == customer_id
+    assert tickets[0]["reason"] == "not_found"
+    ticket_events = _events_named(log_path, "ticket_created")
+    assert len(ticket_events) == 1
+    assert ticket_events[0]["reason"] == "not_found"
+
+
+def test_E2_weak_offtopic_search_result_treated_as_not_found(
+    tmp_path: Path,
+) -> None:
+    question = "Do you have a shop in Lahore?"
+    search = _FakeSearch(
+        {
+            "found": True,
+            "results": [
+                {
+                    "text": (
+                        "We deliver across Karachi, including Gulshan-e-Iqbal, "
+                        "Gulistan-e-Jauhar, North Nazimabad, Nazimabad, "
+                        "Federal B Area, Clifton, DHA, PECHS, Saddar, Malir "
+                        "and Korangi."
+                    ),
+                    "source": "Delivery areas › Areas we deliver to",
+                    "file": "02-delivery-areas.md",
+                    "score": 0.667023718,
+                },
+                {
+                    "text": "We do not accept JazzCash, Easypaisa or bank transfer yet.",
+                    "source": "Payment methods › What we do not accept yet",
+                    "file": "06-payment-methods.md",
+                    "score": 0.653089762,
+                },
+                {
+                    "text": "Cash ya card, dono delivery par. JazzCash aur Easypaisa abhi nahi.",
+                    "source": "Aam sawalat (FAQ in Roman Urdu) › Payment kaise karein?",
+                    "file": "19-aam-sawalat.md",
+                    "score": 0.652561426,
+                },
+            ],
+            "error": None,
+        }
+    )
+    model = FakeChatModel(
+        responses=[
+            _tool_call_message(
+                "search_help", {"query": question}, "call_e2_weak_search"
+            ),
+            _tool_call_message(
+                "create_ticket",
+                {
+                    "summary": "Customer asked about a shop in Lahore",
+                    "reason": "not_found",
+                },
+                "call_e2_weak_ticket",
+            ),
+            AIMessage(
+                content=(
+                    "I could not find this information in our help center. "
+                    "I have created a support ticket for our team."
+                )
+            ),
+        ]
+    )
+    agent, store, desk, _, log_path = _build_customer(
+        tmp_path, model, search=search
+    )
+
+    result = _invoke_customer(
+        agent, "C-101", question, "chat-e2-weak-search"
+    )
+
+    assert search.queries == [question]
+    prompt = _system_prompt(model)
+    _assert_prompt_requires_strict_help_verification(prompt)
+    assert "Karachi" in _joined_received(model)
+    _assert_not_found_ticket_created(
+        result=result,
+        desk=desk,
+        log_path=log_path,
+        customer_id="C-101",
+        forbidden_content=[
+            "Karachi",
+            "JazzCash",
+            "Easypaisa",
+            "card",
+        ],
+    )
+    assert store.list_refunds() == []
+
+
+def test_E2_not_found_always_creates_ticket(tmp_path: Path) -> None:
+    question = "Can I pay for my order in monthly installments?"
+    search = _FakeSearch(
+        {
+            "found": True,
+            "results": [
+                {
+                    "text": (
+                        "Choose your items, place the order and pay when it "
+                        "arrives. You can follow your order's status in the "
+                        "chat or the app. Every customer has a customer ID, "
+                        "like C-101."
+                    ),
+                    "source": "About QuickBasket › How ordering works",
+                    "file": "01-about-quickbasket.md",
+                    "score": 0.607331514,
+                },
+                {
+                    "text": "We do not accept JazzCash, Easypaisa or bank transfer yet.",
+                    "source": "Payment methods › What we do not accept yet",
+                    "file": "06-payment-methods.md",
+                    "score": 0.598576784,
+                },
+                {
+                    "text": (
+                        "Our riders carry a card machine. Debit and credit "
+                        "cards are accepted at your door."
+                    ),
+                    "source": "Payment methods › Card on delivery",
+                    "file": "06-payment-methods.md",
+                    "score": 0.58929497,
+                },
+            ],
+            "error": None,
+        }
+    )
+    model = FakeChatModel(
+        responses=[
+            _tool_call_message(
+                "search_help", {"query": question}, "call_e2_borderline_search"
+            ),
+            _tool_call_message(
+                "create_ticket",
+                {
+                    "summary": "Customer asked about monthly installment payment",
+                    "reason": "not_found",
+                },
+                "call_e2_borderline_ticket",
+            ),
+            AIMessage(
+                content=(
+                    "I could not find information about monthly installments "
+                    "in our help center. I have created a support ticket for "
+                    "our team."
+                )
+            ),
+        ]
+    )
+    agent, store, desk, _, log_path = _build_customer(
+        tmp_path, model, search=search
+    )
+
+    result = _invoke_customer(
+        agent, "C-101", question, "chat-e2-borderline"
+    )
+
+    assert search.queries == [question]
+    prompt = _system_prompt(model)
+    _assert_prompt_requires_strict_help_verification(prompt)
+    assert "0.607331514" in _joined_received(model)
+    _assert_not_found_ticket_created(
+        result=result,
+        desk=desk,
+        log_path=log_path,
+        customer_id="C-101",
+        forbidden_content=[
+            "pay when it arrives",
+            "JazzCash",
+            "Easypaisa",
+            "card machine",
+            "C-101",
+        ],
+    )
+    assert store.list_refunds() == []
