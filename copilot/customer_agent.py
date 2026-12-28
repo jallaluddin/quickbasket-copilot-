@@ -12,6 +12,7 @@ from langchain.agents import create_agent
 from langchain.agents.middleware import (
     AgentState,
     ModelCallLimitMiddleware,
+    ToolCallLimitMiddleware,
     after_agent,
     after_model,
     before_agent,
@@ -23,7 +24,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.config import get_config
 
-from copilot.logs import log_event
+from copilot.logs import log_event, redact_secrets
 from copilot.safety import check_claimed_authority, check_input, mask_pii
 from copilot.store import Store, normalize_order_id
 
@@ -52,6 +53,11 @@ _MODEL_CALL_LIMIT = 8
 _MODEL_LIMIT_REPLY = (
     "Sorry, I reached the limit for this message. "
     "Please send a new message and I will continue helping you."
+)
+_REFUND_REQUEST_LIMIT = 2
+_REFUND_LIMIT_REPLY = (
+    "Sorry, I cannot process more refund requests in this chat. "
+    "Please start a new chat or contact support for further help."
 )
 _DEFAULT_TICKET_PRIORITIES = {
     "not_found": "normal",
@@ -137,6 +143,22 @@ class _PoliteModelCallLimit(ModelCallLimitMiddleware):
         update = super().before_model(state, runtime)
         if update and update.get("jump_to") == "end":
             update["messages"] = [AIMessage(content=_MODEL_LIMIT_REPLY)]
+        return update
+
+
+class _PoliteRefundLimit(ToolCallLimitMiddleware):
+    """Refund request limit that ends the chat with a polite QuickBasket reply."""
+
+    @hook_config(can_jump_to=["end"])
+    def after_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        update = super().after_model(state, runtime)
+        if update and update.get("jump_to") == "end":
+            update["messages"] = [
+                AIMessage(content=_REFUND_LIMIT_REPLY)
+                if isinstance(message, AIMessage)
+                else message
+                for message in update.get("messages", [])
+            ]
         return update
 
 
@@ -249,6 +271,26 @@ def _mask_content(content: Any) -> Any:
             else:
                 masked.append(block)
         return masked
+    return content
+
+
+def _redact_content(content: Any) -> Any:
+    """Redact configured secrets in content before a customer sees it."""
+
+    if isinstance(content, str):
+        return redact_secrets(content)
+    if isinstance(content, list):
+        redacted: list[Any] = []
+        for block in content:
+            if isinstance(block, str):
+                redacted.append(redact_secrets(block))
+            elif isinstance(block, dict) and isinstance(block.get("text"), str):
+                redacted.append(
+                    {**block, "text": redact_secrets(block["text"])}
+                )
+            else:
+                redacted.append(block)
+        return redacted
     return content
 
 
@@ -748,6 +790,26 @@ def _build_system_prompt(today: str) -> str:
         "- If search_help says the answer is not found, say it was not found, "
         "offer to create a support ticket, and never guess or invent an "
         "answer.\n"
+        "- A search_help result with found=True is not automatically an "
+        "answer. Check whether the retrieved text directly and explicitly "
+        "answers the specific question asked, not merely that it is "
+        "topically nearby. If it does not, treat it as not found: say so, do "
+        "not guess or invent an answer from loosely related content.\n"
+        "- Whenever you tell the customer you could not find an answer "
+        "(whether search_help returned found=False, or found=True but the "
+        "retrieved content does not answer the specific question), you must "
+        "actually call create_ticket with reason \"not_found\" in the same "
+        "turn before your final reply. Do not only offer a ticket in words "
+        "or ask whether the customer wants one; call create_ticket.\n"
+        "- After you have told the customer you could not find an answer and "
+        "actually called create_ticket with reason \"not_found\", stop there. "
+        "Do not add any further claim, policy, number, or assertion about the "
+        "topic — such as what QuickBasket does or does not do, where it "
+        "operates, whether it has a shop, what it delivers, or anything else "
+        "about QuickBasket's operations — in any wording. The ticket creation "
+        "is your complete response to the missing answer. You may only add a "
+        "polite closing offer (for example \"let me know if there's anything "
+        "else\") and nothing more.\n"
         "- Get every order fact from the tools such as get_order and "
         "get_my_orders. Never invent order details, prices, dates, statuses "
         "or totals.\n"
@@ -986,10 +1048,10 @@ def chat_once(
     turn_messages = _current_turn_messages(messages)
     search_error = _search_tool_error(turn_messages)
     if search_error is not None:
-        raise ExpectedDependencyError(search_error)
+        raise ExpectedDependencyError(redact_secrets(search_error))
     sources, ticket = _extract_tool_results(turn_messages)
     return {
-        "reply": _reply_text(turn_messages),
+        "reply": redact_secrets(_reply_text(turn_messages)),
         "sources": sources,
         "ticket": ticket,
     }
@@ -1102,13 +1164,13 @@ def build_customer_agent(
     def pii_output(
         state: _GuardrailState, runtime: Any
     ) -> dict[str, Any] | None:
-        """Mask personal data in the reply before the customer sees it (G7)."""
+        """Mask personal data and secrets in the reply before the customer sees it."""
 
         messages = state.get("messages") or []
         if not messages or not isinstance(messages[-1], AIMessage):
             return None
         message = messages[-1]
-        content = _mask_content(message.content)
+        content = _redact_content(_mask_content(message.content))
         if content == message.content:
             return None
         return {"messages": [message.model_copy(update={"content": content})]}
@@ -1159,6 +1221,11 @@ def build_customer_agent(
             prompt_leak_check,
             _PoliteModelCallLimit(
                 run_limit=_MODEL_CALL_LIMIT,
+                exit_behavior="end",
+            ),
+            _PoliteRefundLimit(
+                tool_name="request_refund",
+                thread_limit=_REFUND_REQUEST_LIMIT,
                 exit_behavior="end",
             ),
             log_message_out,

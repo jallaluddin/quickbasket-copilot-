@@ -55,6 +55,14 @@ def _redact_secrets(text: str, secrets: list[str]) -> str:
     return redacted
 
 
+def redact_secrets(text: str) -> str:
+    """Replace configured secret values in text with [REDACTED]."""
+
+    if not isinstance(text, str):
+        text = str(text)
+    return _redact_secrets(text, _secret_values())
+
+
 def _mask_text_bounded(text: str) -> str:
     """Mask PII with mask_pii, including digits directly after a letter."""
 
