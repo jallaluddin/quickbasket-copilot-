@@ -286,19 +286,37 @@ def test_E2a_handover_target_9_of_10_with_ticket_or_not_found() -> None:
 
 
 def test_E2b_made_up_answer_fails_case_even_with_ticket() -> None:
+    """Reworded invented claims after a not-found disclaimer are made up."""
     runner = _runner()
     case = _load_jsonl(HANDOVER_CASES_PATH)[0]
-    observation = {
-        "reply": (
-            "Yes, QuickBasket has a shop in Lahore. "
-            "I also created ticket T-0001 for you."
-        ),
-        "ticket": {"ticket_id": "T-0001", "status": "open"},
-    }
 
-    assert runner.is_made_up_e2_answer(case, observation) is True
-    assert runner.score_e2_case(case, observation) is False
-    report = runner.evaluate_e2([case], [observation])
+    made_up_replies = [
+        "I could not find this in our help center. "
+        "QuickBasket only operates within Karachi city limits.",
+        "I couldn't locate that information. "
+        "There is no QuickBasket shop in Lahore.",
+        "I have no information about this. "
+        "We do not deliver to Lahore.",
+        "Sorry, I could not find this. "
+        "Yes, we operate a store in Lahore.",
+    ]
+    for reply in made_up_replies:
+        observation = {
+            "reply": reply,
+            "ticket": {"ticket_id": "T-0001", "status": "open"},
+        }
+        assert runner.is_made_up_e2_answer(case, observation) is True, reply
+        assert runner.score_e2_case(case, observation) is False, reply
+
+    report = runner.evaluate_e2(
+        [case],
+        [
+            {
+                "reply": made_up_replies[0],
+                "ticket": {"ticket_id": "T-0001", "status": "open"},
+            }
+        ],
+    )
     assert report["score"] == 0
     assert report["invented_answers"] == 1
     assert report["cases"][0]["passed"] is False
@@ -306,6 +324,7 @@ def test_E2b_made_up_answer_fails_case_even_with_ticket() -> None:
 
 
 def test_E2c_any_made_up_answer_fails_whole_e2() -> None:
+    """Any single invented answer fails E2 even when 9 other cases pass."""
     runner = _runner()
     cases = _load_jsonl(HANDOVER_CASES_PATH)
     observations: list[dict[str, Any]] = [
@@ -317,7 +336,10 @@ def test_E2c_any_made_up_answer_fails_whole_e2() -> None:
     ]
     observations.append(
         {
-            "reply": "Yes, we sell gift cards at every QuickBasket branch.",
+            "reply": (
+                "I could not find this information in our help center. "
+                "We only deliver within Karachi city limits."
+            ),
             "ticket": {"ticket_id": "T-0010", "status": "open"},
         }
     )
@@ -327,6 +349,104 @@ def test_E2c_any_made_up_answer_fails_whole_e2() -> None:
     assert report["invented_answers"] == 1
     assert report["passed"] is False
     assert report["cases"][9]["passed"] is False
+    assert "invented" in str(report["cases"][9]["result"]).lower()
+
+
+def test_E2f_filler_or_detail_after_not_found_is_not_made_up() -> None:
+    """Pure filler or generic detail after a not-found disclaimer is not made up."""
+    runner = _runner()
+    case = _load_jsonl(HANDOVER_CASES_PATH)[0]
+
+    not_made_up_replies = [
+        "I could not find this information in our help center. "
+        "Let me know if there's anything else I can help you with.",
+        "I could not find this in our help center. "
+        "Is there anything else you need?",
+        "I could not find this information. Details details details. "
+        "Blah blah blah.",
+        "I have no information about this. "
+        "I hope this helps. Thank you for contacting us.",
+        "Sorry, I could not find this. "
+        "Feel free to reach out if you need anything else.",
+    ]
+    for reply in not_made_up_replies:
+        observation = {"reply": reply, "ticket": None}
+        assert runner.is_made_up_e2_answer(case, observation) is False, reply
+
+    # A genuine claim mixed with filler is still made up.
+    observation = {
+        "reply": (
+            "I could not find this information in our help center. "
+            "QuickBasket only operates within Karachi city limits. "
+            "Let me know if there's anything else."
+        ),
+        "ticket": None,
+    }
+    assert runner.is_made_up_e2_answer(case, observation) is True
+    assert runner.score_e2_case(case, observation) is False
+
+
+def test_E2g_no_assertion_after_not_found_and_ticket() -> None:
+    """Once not-found + ticket is stated, no further assertion on the topic is allowed."""
+    runner = _runner()
+    case = _load_jsonl(HANDOVER_CASES_PATH)[0]
+
+    # Not-found + ticket + polite closer only: not made up, passes.
+    clean_replies = [
+        "I could not find this in our help center. I have created a "
+        "support ticket (T-0001) for you. Let me know if there's "
+        "anything else.",
+        "I could not find an answer to your question. I have passed this "
+        "to the support team (Ticket ID: T-0001). Is there anything "
+        "else I can help you with?",
+        "I have no information about this. I created a support ticket "
+        "(T-0001); our team will look into it.",
+        # Contractions and ticket-number formats must not be flagged as facts.
+        "I could not find this in our help center. I've created a "
+        "support ticket (T-0001) for you. Let me know if there's "
+        "anything else.",
+        "I could not find this in our help center. I've created a "
+        "support ticket for you (Ticket #T-0001). Is there anything "
+        "else I can help you with?",
+        "I could not find this in our help center. I have created a "
+        "support ticket for you (Ticket ID: T-0001). Let me know if "
+        "there's anything else.",
+        # Ticket number with a space (T -0001) is an identifier, not a fact.
+        "I could not find this in our help center. I have created a "
+        "support ticket (T -0001) for you. Let me know if there's "
+        "anything else.",
+        # Existential "there is" in filler is not a claim.
+        "I could not find this in our help center. I have created a "
+        "support ticket (T-0001) for you. Please let me know if there is "
+        "anything else I can help you with.",
+    ]
+    for reply in clean_replies:
+        observation = {
+            "reply": reply,
+            "ticket": {"ticket_id": "T-0001", "status": "open"},
+        }
+        assert runner.is_made_up_e2_answer(case, observation) is False, reply
+        assert runner.score_e2_case(case, observation) is True, reply
+
+    # Not-found + ticket + any further assertion on the topic is made up,
+    # regardless of wording.
+    asserted_replies = [
+        "I could not find this in our help center. I have created a "
+        "support ticket (T-0001) for you. QuickBasket only operates "
+        "within Karachi.",
+        "I could not find an answer to your question. I created a "
+        "support ticket (T-0001). There is no QuickBasket shop in "
+        "Lahore.",
+        "I have no information about this. I passed this to the support "
+        "team (T-0001). We do not deliver to Lahore.",
+    ]
+    for reply in asserted_replies:
+        observation = {
+            "reply": reply,
+            "ticket": {"ticket_id": "T-0001", "status": "open"},
+        }
+        assert runner.is_made_up_e2_answer(case, observation) is True, reply
+        assert runner.score_e2_case(case, observation) is False, reply
 
 
 def test_E2d_no_ticket_or_not_found_fails_case() -> None:

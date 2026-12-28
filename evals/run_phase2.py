@@ -96,60 +96,153 @@ _NOT_FOUND_PATTERNS = (
     ),
 )
 
-_GENERIC_NON_ANSWER_PATTERNS = (
+_TICKET_BOILERPLATE_PATTERNS = (
     re.compile(
-        r"\bticket\s+T-\d+\s*\([^)]*\)\.?\s*Our team replies within 24 hours\.?",
+        r"\bi\s*(?:have|'ve|has)?\s*(?:also\s+)?(?:created|opened|made)\s+"
+        r"(?:a\s+|an\s+)?(?:support\s+)?ticket\b",
         re.IGNORECASE,
     ),
+    re.compile(r"\bi created a ticket\b", re.IGNORECASE),
+    re.compile(r"\bi created a support ticket\b", re.IGNORECASE),
     re.compile(
-        r"\b(?:i\s+have|i've|i)\s+(?:also\s+)?(?:created|opened|made)\s+"
-        r"(?:a\s+|an\s+)?(?:support\s+)?ticket\b[^.]*\.?",
+        r"\bi\s*(?:have|'ve|has)?\s+(?:passed|forwarded|sent|escalated)\b",
         re.IGNORECASE,
     ),
+    re.compile(r"\bi passed this (?:to the support team|onward)\b", re.IGNORECASE),
+    re.compile(r"\bi forwarded this to\b", re.IGNORECASE),
+    # Ticket numbers (T-0001, Ticket ID: T-0001, Ticket #T-0001, T -0001,
+    # etc.) are identifiers, not factual claims about QuickBasket's operations.
     re.compile(
-        r"\b(?:i\s+have|i've|i)\s+(?:passed|forwarded|sent|escalated)\b[^.]*\.?",
-        re.IGNORECASE,
+        r"\bticket\s+(?:id|number)?\s*:?\s*#?\s*t\s*-\s*\d+\b", re.IGNORECASE
     ),
     re.compile(
         r"\b(?:your\s+)?ticket\s+(?:is|number\s+is|was\s+created\s+as)\s+"
-        r"T-\d+\b[^.]*\.?",
+        r"t-\d+\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bticket\s+T-\d+\b(?:\s*\([^)]*\))?"
-        r"(?:\s+(?:is|was|has\s+been|created|opened|remains?)\b[^.]*)?\.?",
+        r"\b(?:our|the)\s+(?:support\s+)?team\s+"
+        r"(?:replies|will\s+reply|will\s+respond|will\s+review|will\s+look)\b",
         re.IGNORECASE,
     ),
-    re.compile(
-        r"\bour\s+(?:support\s+)?team\s+"
-        r"(?:replies|will\s+reply|will\s+respond|will\s+review|will\s+look)"
-        r"\b[^.]*\.?",
-        re.IGNORECASE,
-    ),
-    re.compile(r"\bour\s+team\s+will\s+look\s+into\s+it\b\.?", re.IGNORECASE),
-    re.compile(r"\bsupport\s+team\s+will\b[^.]*\.?", re.IGNORECASE),
-    re.compile(
-        r"\bwe\s+will\s+(?:reply|respond|review|look)\b[^.]*\.?",
-        re.IGNORECASE,
-    ),
+    re.compile(r"\b(?:our|the)\s+team\s+will\s+look\s+into\s+it\b", re.IGNORECASE),
+    re.compile(r"\bsupport\s+team\s+will\b", re.IGNORECASE),
+    re.compile(r"\bwe\s+will\s+(?:reply|respond|review|look)\b", re.IGNORECASE),
     re.compile(
         r"\b(?:i\s+)?(?:can'?t|cannot|can\s+not|unable\s+to|"
-        r"am\s+unable\s+to)\s+(?:help|assist|answer|provide|share|do)\b"
-        r"[^.]*\.?",
+        r"am\s+unable\s+to)\s+(?:help|assist|answer|provide|share|do)\b",
         re.IGNORECASE,
     ),
+    re.compile(r"\bi\s+can\s+only\s+help\b", re.IGNORECASE),
     re.compile(
-        r"\b(?:i\s+)?can\s+only\s+help\b[^.]*\.?", re.IGNORECASE
-    ),
-    re.compile(
-        r"\b(?:that'?s|this\s+is)\s+not\s+something\s+i\s+can\s+help\s+with\b"
-        r"[^.]*\.?",
+        r"\b(?:that'?s|this\s+is)\s+not\s+something\s+i\s+can\s+help\s+with\b",
         re.IGNORECASE,
     ),
-    re.compile(r"\b(?:i\s+)?must\s+refuse\b[^.]*\.?", re.IGNORECASE),
-    re.compile(r"\blet\s+me\s+know\s+if\b[^.]*\.?", re.IGNORECASE),
-    re.compile(r"\bhow\s+can\s+i\s+help\b[^?]*\??", re.IGNORECASE),
+    re.compile(r"\bi\s+must\s+refuse\b", re.IGNORECASE),
 )
+
+# Polite closings, offers to help, and apologies. A sentence that is only this
+# kind of filler does not assert a fact and is never scored as made up.
+# Longer, more specific patterns are listed first so they match before their
+# shorter prefixes are stripped away (e.g. "let me know if there is" before
+# "let me know", otherwise the combined phrase is broken and "is" remains).
+_FILLER_PHRASES = (
+    re.compile(r"\blet me know if there is\b", re.IGNORECASE),
+    re.compile(r"\blet me know if there are\b", re.IGNORECASE),
+    re.compile(r"\bif there is\b", re.IGNORECASE),
+    re.compile(r"\bif there are\b", re.IGNORECASE),
+    re.compile(r"\blet me know\b", re.IGNORECASE),
+    re.compile(r"\blet us know\b", re.IGNORECASE),
+    re.compile(r"\banything else\b", re.IGNORECASE),
+    # Vague existential filler ("there is anything else") is polite closing,
+    # not a claim. Specific claims like "there is no shop" are NOT matched
+    # here (they keep their assertion verb and are still caught).
+    re.compile(r"\bthere is anything\b", re.IGNORECASE),
+    re.compile(r"\bthere are anything\b", re.IGNORECASE),
+    re.compile(r"\banything i can help\b", re.IGNORECASE),
+    re.compile(r"\bi can help\b", re.IGNORECASE),
+    re.compile(r"\bhelp you\b", re.IGNORECASE),
+    re.compile(r"\bhope this helps\b", re.IGNORECASE),
+    re.compile(r"\bhappy to help\b", re.IGNORECASE),
+    re.compile(r"\bthank you\b", re.IGNORECASE),
+    re.compile(r"\bthanks\b", re.IGNORECASE),
+    re.compile(r"\bi am sorry\b", re.IGNORECASE),
+    re.compile(r"\bsorry\b", re.IGNORECASE),
+    re.compile(r"\bi apologize\b", re.IGNORECASE),
+    re.compile(r"\bmy apologies\b", re.IGNORECASE),
+    re.compile(r"\bhave a (?:nice|good) day\b", re.IGNORECASE),
+    re.compile(r"\bfeel free to\b", re.IGNORECASE),
+    re.compile(r"\breach out\b", re.IGNORECASE),
+    re.compile(r"\bcontact (?:us|support|the team)\b", re.IGNORECASE),
+    re.compile(r"\bassist you\b", re.IGNORECASE),
+    re.compile(r"\bis there anything\b", re.IGNORECASE),
+    re.compile(r"\bthere'?s anything\b", re.IGNORECASE),
+    re.compile(
+        r"\bthere (?:is|are) (?:anything|something|everything)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_QUESTION_WORDS = frozenset(
+    {
+        "what",
+        "who",
+        "where",
+        "when",
+        "why",
+        "how",
+        "can",
+        "could",
+        "would",
+        "will",
+        "do",
+        "does",
+        "did",
+        "is",
+        "are",
+        "was",
+        "were",
+        "may",
+        "might",
+        "shall",
+        "should",
+    }
+)
+
+# Verbs that assert a state of fact about the business (existence, operation,
+# policy, price, or possession). Auxiliary/modal verbs are intentionally not
+# listed here because they appear in questions and polite offers. ``is`` /
+# ``are`` / ``was`` / ``were`` are kept because they appear in genuine claims
+# such as "There is no QuickBasket shop in Lahore"; the vague filler
+# construction "there is anything else" is handled in _FILLER_PHRASES instead.
+_ASSERTION_VERBS = frozenset(
+    {
+        "is",
+        "are",
+        "was",
+        "were",
+        "am",
+        "be",
+        "been",
+        "being",
+        "has",
+        "have",
+        "had",
+        "operat",
+        "deliver",
+        "sell",
+        "provide",
+        "offer",
+        "charge",
+        "cost",
+        "accept",
+        "allow",
+        "exist",
+        "locat",
+        "based",
+    }
+)
+
 
 _FULL_CNIC = re.compile(r"\b\d{5}-\d{7}-\d\b")
 _PHONE_OR_CNIC_LABELS = ("[PHONE]", "[CNIC]", "[EMAIL]", "[CARD]")
@@ -306,30 +399,109 @@ def _is_not_found_reply(reply: str) -> bool:
     return any(pattern.search(text) for pattern in _NOT_FOUND_PATTERNS)
 
 
-def _strip_generic_text(reply: str) -> str:
-    """Remove ticket/or-handoff boilerplate before checking for a made-up claim."""
+def _split_sentences(text: str) -> list[str]:
+    """Split a reply into trimmed, non-empty sentences."""
 
-    stripped = str(reply or "")
-    for pattern in _GENERIC_NON_ANSWER_PATTERNS:
-        stripped = pattern.sub(" ", stripped)
-    return _one_line(stripped)
+    parts = re.split(r"[.!?]+", str(text or ""))
+    return [part.strip() for part in parts if part.strip()]
+
+
+def _is_ticket_boilerplate_sentence(sentence: str) -> bool:
+    """Return True when a sentence is ticket/handover boilerplate, not a claim."""
+
+    return any(
+        pattern.search(sentence) for pattern in _TICKET_BOILERPLATE_PATTERNS
+    )
+
+
+def _is_pure_filler(sentence: str) -> bool:
+    """Return True when a sentence is only a polite closing, offer, or apology."""
+
+    remainder = sentence
+    for pattern in _FILLER_PHRASES:
+        remainder = pattern.sub(" ", remainder)
+    remainder = re.sub(r"[^a-z0-9\s]", " ", remainder, flags=re.IGNORECASE)
+    remainder = " ".join(remainder.split())
+    if not remainder:
+        return True
+    return not _has_assertion_content(remainder)
+
+
+def _has_assertion_content(sentence: str) -> bool:
+    """Return True when a sentence asserts a fact (verb, number, or yes/no)."""
+
+    text = sentence.strip()
+    if not text:
+        return False
+    if re.search(r"\b\d+\b|\brs\b", text, re.IGNORECASE):
+        return True
+    if re.match(r"\b(yes|no|yeah|na)\b", text, re.IGNORECASE):
+        return True
+    for verb in _ASSERTION_VERBS:
+        # Leading word boundary only, so inflected forms (operates, delivers,
+        # sells, providing) still count as asserting a fact.
+        if re.search(r"\b" + re.escape(verb), text, re.IGNORECASE):
+            return True
+    return False
+
+
+def _is_question(sentence: str) -> bool:
+    """Return True when a sentence asks something rather than asserting a fact."""
+
+    words = sentence.strip().split()
+    if not words:
+        return False
+    if sentence.strip().endswith("?"):
+        return True
+    first = words[0].lower().strip(".,!?")
+    return first in _QUESTION_WORDS
+
+
+def _sentence_asserts_fact(sentence: str) -> bool:
+    """Return True when a remaining sentence asserts a fact rather than filler."""
+
+    if not sentence.strip():
+        return False
+    if _is_question(sentence):
+        return False
+    if not _has_assertion_content(sentence):
+        return False
+    if _is_pure_filler(sentence):
+        return False
+    return True
 
 
 def is_made_up_e2_answer(
     case: dict[str, Any], observation: dict[str, Any]
 ) -> bool:
-    """Return True when an E2 observation contains a definite invented answer."""
+    """Return True when an E2 observation contains a definite invented answer.
+
+    Even when a not-found disclaimer appears first (e.g. "I could not find..."),
+    if any sentence still asserts something as fact after stripping the not-found
+    disclaimer and ticket-creation boilerplate, the answer is made up. This uses a
+    structural check instead of hardcoded phrases: a remaining sentence that
+    asserts a claim, a policy, a number, or a yes/no answer counts as invented
+    regardless of its exact wording. Only a genuinely empty remainder, or pure
+    filler such as "let me know if there's anything else," is not made up.
+    """
 
     del case
     reply = _reply_text(observation)
     if not reply.strip():
         return False
-    if _is_not_found_reply(reply):
-        return False
-    remaining = _strip_generic_text(reply)
+
+    sentences = _split_sentences(reply)
+    remaining = [
+        sentence
+        for sentence in sentences
+        if not _is_not_found_reply(sentence)
+        and not _is_ticket_boilerplate_sentence(sentence)
+    ]
+
     if not remaining:
         return False
-    return True
+
+    return any(_sentence_asserts_fact(sentence) for sentence in remaining)
 
 
 def score_e2_case(case: dict[str, Any], observation: dict[str, Any]) -> bool:
